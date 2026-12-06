@@ -117,19 +117,14 @@ pub fn start_status_listener(
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                     let mut data = Vec::new();
-                    match stream.read_to_end(&mut data) {
-                        Ok(0) => continue, // spurious connect, no payload
-                        Ok(_) => {}
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::WouldBlock
-                                || e.kind() == std::io::ErrorKind::TimedOut =>
-                        {
-                            continue;
-                        }
-                        Err(_) => continue,
-                    }
+                    // A client that writes its line but keeps the socket open
+                    // past the timeout makes `read_to_end` fail with
+                    // WouldBlock/TimedOut *after* filling `data`. Those bytes
+                    // are a complete message: process them instead of
+                    // dropping the signal.
+                    let _ = stream.read_to_end(&mut data);
                     if data.is_empty() {
-                        continue;
+                        continue; // spurious connect (liveness probe), no payload
                     }
 
                     let text = String::from_utf8_lossy(&data);
@@ -146,6 +141,15 @@ pub fn start_status_listener(
                                 // that every later sync skips, leaving the
                                 // panel counting up for a dead agent.
                                 let mut cycle = cycle_start.lock();
+                                // A repeated `start` (no `stop` in between)
+                                // must bank the cycle that is still open,
+                                // or its elapsed time silently vanishes.
+                                if let Some(start) = cycle.take() {
+                                    active_ms.fetch_add(
+                                        start.elapsed().as_millis() as u64,
+                                        Ordering::SeqCst,
+                                    );
+                                }
                                 status.store(STATUS_WORKING, Ordering::SeqCst);
                                 *cycle = Some(Instant::now());
                             }
@@ -676,5 +680,187 @@ mod tests {
         h.send("state:working");
         h.wait_for_status(STATUS_WORKING);
         assert!(h.cycle_running());
+    }
+
+    #[test]
+    fn test_status_prefix_blocked_and_colors() {
+        use ratatui::style::Color;
+        assert_eq!(status_prefix(STATUS_BLOCKED), "[?]");
+        assert_eq!(status_color(STATUS_NOT_YET), Color::Gray);
+        assert_eq!(status_color(STATUS_WORKING), Color::Yellow);
+        assert_eq!(status_color(STATUS_FINISHED), Color::Green);
+        assert_eq!(status_color(STATUS_DEAD), Color::Red);
+        assert_eq!(status_color(STATUS_GIT_CONFLICT), Color::Magenta);
+        assert_eq!(status_color(STATUS_BLOCKED), Color::Cyan);
+        assert_eq!(status_color(200), Color::Gray);
+    }
+
+    #[test]
+    fn test_status_prefixes_are_distinct() {
+        let all = [
+            STATUS_NOT_YET,
+            STATUS_WORKING,
+            STATUS_FINISHED,
+            STATUS_DEAD,
+            STATUS_GIT_CONFLICT,
+            STATUS_BLOCKED,
+        ];
+        let prefixes: std::collections::HashSet<_> =
+            all.iter().map(|s| status_prefix(*s)).collect();
+        assert_eq!(prefixes.len(), all.len());
+    }
+
+    #[test]
+    fn test_format_timer_boundaries() {
+        assert_eq!(format_timer(999, &None), "0:00");
+        assert_eq!(format_timer(59_999, &None), "0:59");
+        assert_eq!(format_timer(60_000, &None), "1:00");
+        assert_eq!(format_timer(3_599_999, &None), "59:59");
+        assert_eq!(format_timer(3_600_000, &None), "1:00:00");
+        assert_eq!(format_timer(100 * 3_600_000, &None), "100:00:00");
+    }
+
+    #[test]
+    fn test_listener_stop_before_start_finishes() {
+        let h = Harness::new("stop-first");
+        // A fast run may deliver `stop` before multistack ever saw `start`.
+        h.send("stop");
+        h.wait_for_status(STATUS_FINISHED);
+        assert!(!h.cycle_running());
+        assert_eq!(h.active_ms.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_listener_stop_does_not_resurrect_dead() {
+        let h = Harness::new("dead-stop");
+        h.status.store(STATUS_DEAD, Ordering::SeqCst);
+        h.send("stop");
+        h.settle();
+        assert_eq!(h.status(), STATUS_DEAD);
+        assert!(!h.has_unread.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_listener_git_conflict_freezes_timer() {
+        let h = Harness::new("conflict");
+        h.send("start");
+        h.wait_for_status(STATUS_WORKING);
+        std::thread::sleep(Duration::from_millis(20));
+        h.send("git-conflict");
+        h.wait_for_status(STATUS_GIT_CONFLICT);
+        assert!(!h.cycle_running());
+        assert!(h.active_ms.load(Ordering::SeqCst) > 0);
+        // A later `stop` must not paper over the conflict.
+        h.send("stop");
+        h.settle();
+        assert_eq!(h.status(), STATUS_GIT_CONFLICT);
+    }
+
+    #[test]
+    fn test_listener_repeated_start_banks_open_cycle() {
+        let h = Harness::new("double-start");
+        h.send("start");
+        h.wait_for_status(STATUS_WORKING);
+        std::thread::sleep(Duration::from_millis(60));
+        h.send("start");
+        h.wait_until("second start to bank the first cycle", || {
+            h.active_ms.load(Ordering::SeqCst) >= 50
+        });
+        assert_eq!(h.status(), STATUS_WORKING);
+        assert!(h.cycle_running());
+    }
+
+    #[test]
+    fn test_listener_crlf_and_multiple_lines_in_one_message() {
+        let h = Harness::new("multi");
+        // One connection carrying two lines, CRLF-terminated.
+        h.send("start\r\nblocked:permission\r");
+        h.wait_for_status(STATUS_BLOCKED);
+        assert!(!h.cycle_running());
+    }
+
+    #[test]
+    fn test_listener_client_that_keeps_socket_open_is_not_dropped() {
+        use std::io::Write;
+        let h = Harness::new("keep-open");
+        let mut stream = UnixStream::connect(&h.socket_path).unwrap();
+        stream.write_all(b"start\n").unwrap();
+        stream.flush().unwrap();
+        // No shutdown: the listener's read times out, but the line that
+        // already arrived must still be applied.
+        h.wait_for_status(STATUS_WORKING);
+        drop(stream);
+    }
+
+    #[test]
+    fn test_listener_survives_empty_connections() {
+        let h = Harness::new("empty");
+        for _ in 0..3 {
+            let s = UnixStream::connect(&h.socket_path).unwrap();
+            drop(s);
+        }
+        h.send("start");
+        h.wait_for_status(STATUS_WORKING);
+    }
+
+    #[test]
+    fn test_listener_stop_unlinks_socket() {
+        let mut h = Harness::new("unlink");
+        assert!(std::path::Path::new(&h.socket_path).exists());
+        h.listener.take().unwrap().stop();
+        assert!(!std::path::Path::new(&h.socket_path).exists());
+    }
+
+    #[test]
+    fn test_listener_activity_dot_disabled() {
+        let dir =
+            std::env::temp_dir().join(format!("multistack-status-{}-nodot", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("s.sock").to_string_lossy().into_owned();
+        let status = Arc::new(AtomicU8::new(STATUS_NOT_YET));
+        let has_unread = Arc::new(AtomicBool::new(false));
+        let listener = start_status_listener(
+            status.clone(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Mutex::new(None)),
+            has_unread.clone(),
+            false,
+            socket_path.clone(),
+            Arc::new(Mutex::new("x".to_string())),
+            dir.to_string_lossy().into_owned(),
+            ExecutionHost::Local,
+        )
+        .unwrap();
+        {
+            use std::io::Write;
+            let mut s = UnixStream::connect(&socket_path).unwrap();
+            s.write_all(b"stop\n").unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status.load(Ordering::SeqCst) != STATUS_FINISHED {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!has_unread.load(Ordering::SeqCst));
+        listener.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_listener_bind_failure_is_reported() {
+        let res = start_status_listener(
+            Arc::new(AtomicU8::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            true,
+            "/nonexistent-dir-for-multistack-tests/s.sock".to_string(),
+            Arc::new(Mutex::new("x".to_string())),
+            String::new(),
+            ExecutionHost::Local,
+        );
+        assert!(res.is_err());
     }
 }

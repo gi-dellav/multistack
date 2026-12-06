@@ -9,8 +9,9 @@ use ratatui_explorer_multistack::{FileExplorerBuilder, Theme};
 use crate::Mode;
 use crate::persistence::save_projects;
 use crate::process::{
-    Launch, Process, SpawnSpec, StatusOptions, resize_parsers, run_speck_apply_if_present,
-    spawn_process, spawn_pty,
+    Launch, Process, SpawnSpec, StatusOptions, resize_parser, resize_parsers,
+    run_speck_apply_for_process, run_speck_apply_if_present, screen_size, spawn_process, spawn_pty,
+    speck_dirs,
 };
 use crate::project::{ListEntry, Project, is_agent, resolve_project};
 use crate::remote::{self, ProjectTarget};
@@ -39,37 +40,27 @@ pub fn process_event(
         Event::Resize(w, h) => {
             *term_cols = w;
             *term_rows = h;
+            // The child must see the same (clamped) geometry as the parser
+            // that renders it, or its full-screen layout is cut off.
+            let (rows, cols) = screen_size(h, w);
+            let size = PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            };
             for proc in processes.iter_mut() {
                 if let Some(ref master) = proc.master {
-                    let _ = master.resize(PtySize {
-                        rows: h,
-                        cols: w,
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    });
+                    let _ = master.resize(size);
                 }
             }
             resize_parsers(processes, h, w);
             // Also resize TempTty if active (its process is stored inside Mode)
             if let Mode::TempTty { process, .. } = mode {
                 if let Some(ref master) = process.master {
-                    let _ = master.resize(PtySize {
-                        rows: h,
-                        cols: w,
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    });
+                    let _ = master.resize(size);
                 }
-                // Resize its parser and invalidate cache
-                {
-                    let mut parser = process.parser.lock();
-                    let old_screen = parser.screen().clone();
-                    let rows = if h == 0 { 24 } else { h };
-                    let cols = if w == 0 { 80 } else { w };
-                    let mut new_parser = vt100::Parser::new(rows, cols, old_screen.scrollback());
-                    new_parser.process(&old_screen.contents_formatted());
-                    *parser = new_parser;
-                }
+                resize_parser(&process.parser, h, w);
                 *process.prev_screen.lock() = None;
             }
         }
@@ -98,30 +89,22 @@ pub fn process_event(
             match mode {
                 Mode::Tty { process_id } => {
                     let pid = *process_id;
-                    if let Some(proc) = processes.iter_mut().find(|p| p.id == pid)
-                        && let Some(ref mut writer) = proc.master_writer
-                    {
-                        let _ = writer.write_all(text.as_bytes());
-                        let _ = writer.flush();
+                    if let Some(proc) = processes.iter_mut().find(|p| p.id == pid) {
+                        write_paste(proc, &text);
                     }
                 }
                 Mode::TempTty { process, .. } => {
-                    if let Some(ref mut writer) = process.master_writer {
-                        let _ = writer.write_all(text.as_bytes());
-                        let _ = writer.flush();
-                    }
+                    write_paste(process, &text);
                 }
                 Mode::Prompt { input, .. } => {
-                    // Filter out control characters that could trigger unintended actions;
+                    // Filter out control characters (newlines, tabs, escape
+                    // sequences) that could trigger unintended actions;
                     // keep printable pasted text for prompt input.
-                    let filtered: String =
-                        text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
-                    input.push_str(&filtered);
+                    input.push_str(&printable(&text));
                 }
                 Mode::DirPicker { explorer, .. } => {
                     if let Some(current) = explorer.search_query().cloned() {
-                        let filtered: String =
-                            text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+                        let filtered = printable(&text);
                         let _ = explorer.set_search_query(Some(format!("{}{}", current, filtered)));
                     }
                 }
@@ -131,6 +114,42 @@ pub fn process_event(
         _ => {}
     }
     Ok(false)
+}
+
+/// `text` without control characters (single-line prompt input).
+fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Bytes to send a child for a paste. When the child enabled bracketed
+/// paste (`ESC[?2004h`, as every line editor / agent prompt does), the text
+/// must be framed by `ESC[200~ ... ESC[201~`: unframed, each pasted newline
+/// is an Enter and a multi-line paste submits line by line. An end marker
+/// inside the pasted text would let it break out of the frame, so strip it.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
+    let body = text.replace("\x1b[201~", "");
+    let mut out = Vec::with_capacity(body.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(body.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
+}
+
+fn write_paste(proc: &mut Process, text: &str) {
+    let bracketed = proc.parser.lock().screen().bracketed_paste();
+    if let Some(ref mut writer) = proc.master_writer {
+        let _ = writer.write_all(&paste_bytes(text, bracketed));
+        let _ = writer.flush();
+    }
+}
+
+/// Encode a key for a child, honouring its application-cursor mode.
+fn key_bytes_for(proc: &Process, key: &crossterm::event::KeyEvent) -> Vec<u8> {
+    let app_cursor = proc.parser.lock().screen().application_cursor();
+    key_to_bytes_mode(key, app_cursor)
 }
 
 fn find_project_target(projects: &[Project], project_id: usize) -> Option<&ProjectTarget> {
@@ -246,6 +265,17 @@ fn spawn_zerostack(
                 .show();
         }
     }
+}
+
+/// Expand a leading `~` / `~/` to the home directory (the shell would; a
+/// typed `~/proj` must not be rejected as a missing directory).
+fn expand_tilde(path: &str) -> String {
+    if (path == "~" || path.starts_with("~/"))
+        && let Some(home) = dirs::home_dir()
+    {
+        return format!("{}{}", home.to_string_lossy(), &path[1..]);
+    }
+    path.to_string()
 }
 
 fn worktree_name(title: &str) -> String {
@@ -456,12 +486,21 @@ fn process_key(
                             .rposition(|e| matches!(e, ListEntry::ProjectHeader(pid) if *pid == project_id))
                             .unwrap_or(0)
                         };
+                        // Flush pending specs once per directory: the project
+                        // itself plus every agent worktree under it.
                         if let Some(target) = find_project_target(projects, project_id) {
-                            run_speck_apply_if_present(&target.execution_host(), target.dir());
-                        }
-                        // Also flush any agent worktrees under this project.
-                        for p in processes.iter().filter(|p| p.project_id == project_id) {
-                            run_speck_apply_if_present(&p.host, &p.effective_dir());
+                            let mut dirs = vec![target.dir().to_string()];
+                            for p in processes.iter().filter(|p| p.project_id == project_id) {
+                                for dir in speck_dirs(p) {
+                                    if !dirs.contains(&dir) {
+                                        dirs.push(dir);
+                                    }
+                                }
+                            }
+                            let host = target.execution_host();
+                            for dir in &dirs {
+                                run_speck_apply_if_present(&host, dir);
+                            }
                         }
                         processes.retain(|p| p.project_id != project_id);
                         projects.retain(|p| p.id != project_id);
@@ -587,7 +626,7 @@ fn process_key(
                         && let ListEntry::Agent(proc_id) = entries[*selected]
                     {
                         if let Some(proc) = processes.iter().find(|p| p.id == proc_id) {
-                            run_speck_apply_if_present(&proc.host, &proc.project_dir);
+                            run_speck_apply_for_process(proc);
                         }
                         processes.retain(|p| p.id != proc_id);
                         if *selected > 0 {
@@ -655,11 +694,11 @@ fn process_key(
                     *mode = Mode::Normal { selected: idx };
                 }
                 _ => {
-                    if let Some(proc) = processes.iter_mut().find(|p| p.id == pid)
-                        && let Some(ref mut writer) = proc.master_writer
-                    {
-                        let bytes = key_to_bytes(&key);
-                        if !bytes.is_empty() {
+                    if let Some(proc) = processes.iter_mut().find(|p| p.id == pid) {
+                        let bytes = key_bytes_for(proc, &key);
+                        if !bytes.is_empty()
+                            && let Some(ref mut writer) = proc.master_writer
+                        {
                             let _ = writer.write_all(&bytes);
                             let _ = writer.flush();
                         }
@@ -677,12 +716,12 @@ fn process_key(
                 };
             }
             _ => {
-                if let Some(ref mut writer) = process.master_writer {
-                    let bytes = key_to_bytes(&key);
-                    if !bytes.is_empty() {
-                        let _ = writer.write_all(&bytes);
-                        let _ = writer.flush();
-                    }
+                let bytes = key_bytes_for(process, &key);
+                if !bytes.is_empty()
+                    && let Some(ref mut writer) = process.master_writer
+                {
+                    let _ = writer.write_all(&bytes);
+                    let _ = writer.flush();
                 }
             }
         },
@@ -754,7 +793,8 @@ fn process_key(
                     }
                     crate::PromptPurpose::NewProject => {
                         if !title.is_empty() {
-                            let path = Path::new(&title);
+                            let expanded = expand_tilde(&title);
+                            let path = Path::new(&expanded);
                             if path.is_dir() {
                                 let dir = path
                                     .canonicalize()
@@ -865,7 +905,14 @@ fn process_key(
             KeyCode::F(1) => {
                 open_help(show_help, help_page, help_scroll);
             }
-            KeyCode::Char(c) => {
+            // Ctrl/Alt chords are commands, not text: Ctrl+C must not
+            // insert a literal `c` into a project path or agent name.
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
                 input.push(c);
             }
             _ => {}
@@ -956,16 +1003,47 @@ fn process_key(
     Ok(false)
 }
 
+#[cfg(test)]
 fn key_to_bytes(key: &crossterm::event::KeyEvent) -> Vec<u8> {
+    key_to_bytes_mode(key, false)
+}
+
+/// Encode a key event as the bytes a terminal would send. `app_cursor` is
+/// the child's DECCKM state (`ESC[?1h`): unmodified arrows / Home / End are
+/// then sent as SS3 (`ESC O A`) like a real terminal does.
+fn key_to_bytes_mode(key: &crossterm::event::KeyEvent, app_cursor: bool) -> Vec<u8> {
+    // Alt (Meta) prefixes ESC to whatever the key sends without Alt, which
+    // also covers Ctrl+Alt+char and Alt+Backspace. Keys with a CSI
+    // modifier encoding (arrows) carry Alt in the parameter instead.
     if key.modifiers.contains(KeyModifiers::ALT)
-        && let KeyCode::Char(c) = key.code
+        && matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Tab
+        )
     {
+        let mut plain = *key;
+        plain.modifiers.remove(KeyModifiers::ALT);
+        let inner = key_to_bytes_mode(&plain, app_cursor);
+        if inner.is_empty() {
+            return inner;
+        }
         let mut bytes = vec![0x1b];
-        let mut buf = [0u8; 4];
-        let encoded = c.encode_utf8(&mut buf);
-        bytes.extend_from_slice(encoded.as_bytes());
+        bytes.extend_from_slice(&inner);
         return bytes;
     }
+
+    let has_mods = key
+        .modifiers
+        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL);
+    let cursor_key = |final_byte: u8| -> Vec<u8> {
+        if has_mods {
+            modified_arrow(final_byte, key.modifiers)
+        } else if app_cursor {
+            vec![0x1b, b'O', final_byte]
+        } else {
+            vec![0x1b, b'[', final_byte]
+        }
+    };
 
     match key.code {
         KeyCode::Char(c) => {
@@ -973,14 +1051,13 @@ fn key_to_bytes(key: &crossterm::event::KeyEvent) -> Vec<u8> {
                 match c {
                     'a'..='z' => vec![c as u8 - b'a' + 1],
                     'A'..='Z' => vec![c as u8 - b'A' + 1],
-                    '@' => vec![0x00],
-                    '[' => vec![0x1b],
-                    '\\' => vec![0x1c],
-                    ']' => vec![0x1d],
-                    '^' => vec![0x1e],
-                    '_' => vec![0x1f],
-                    '?' => vec![0x7f],
-                    '2' => vec![0x00],
+                    '@' | ' ' | '2' => vec![0x00],
+                    '[' | '3' => vec![0x1b],
+                    '\\' | '4' => vec![0x1c],
+                    ']' | '5' => vec![0x1d],
+                    '^' | '6' => vec![0x1e],
+                    '_' | '7' | '/' => vec![0x1f],
+                    '?' | '8' => vec![0x7f],
                     _ => vec![],
                 }
             } else {
@@ -1004,18 +1081,12 @@ fn key_to_bytes(key: &crossterm::event::KeyEvent) -> Vec<u8> {
         KeyCode::Tab => vec![b'\t'],
         KeyCode::BackTab => vec![0x1b, b'[', b'Z'],
         KeyCode::Esc => vec![0x1b],
-        KeyCode::Up => vec![0x1b, b'[', b'A'],
-        KeyCode::Down => vec![0x1b, b'[', b'B'],
-        KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            modified_arrow(b'C', key.modifiers)
-        }
-        KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            modified_arrow(b'D', key.modifiers)
-        }
-        KeyCode::Right => vec![0x1b, b'[', b'C'],
-        KeyCode::Left => vec![0x1b, b'[', b'D'],
-        KeyCode::Home => vec![0x1b, b'[', b'H'],
-        KeyCode::End => vec![0x1b, b'[', b'F'],
+        KeyCode::Up => cursor_key(b'A'),
+        KeyCode::Down => cursor_key(b'B'),
+        KeyCode::Right => cursor_key(b'C'),
+        KeyCode::Left => cursor_key(b'D'),
+        KeyCode::Home => cursor_key(b'H'),
+        KeyCode::End => cursor_key(b'F'),
         KeyCode::Delete => vec![0x1b, b'[', b'3', b'~'],
         KeyCode::Insert => vec![0x1b, b'[', b'2', b'~'],
         KeyCode::PageUp => vec![0x1b, b'[', b'5', b'~'],
@@ -1250,10 +1321,9 @@ mod tests {
     fn test_key_to_bytes_alt_combination() {
         // Alt+Enter already tested, but Alt+Char
         assert_eq!(key_to_bytes(&alt(KeyCode::Char('a'))), vec![0x1b, b'a']);
-        // Alt with non-char should fall through to match (e.g., Alt+Enter)
-        // Non-char Alt handling is only for Char, other keys go to match arm
+        // Alt on a cursor key rides in the xterm modifier parameter (3).
         let alt_up = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
-        assert_eq!(key_to_bytes(&alt_up), vec![0x1b, b'[', b'A']);
+        assert_eq!(key_to_bytes(&alt_up), b"\x1b[1;3A".to_vec());
     }
 
     #[test]
@@ -2207,5 +2277,639 @@ mod tests {
         .unwrap();
         assert!(projects.is_empty());
         assert!(matches!(mode, crate::Mode::Prompt { .. }));
+    }
+
+    // ---- Shared harness for the tests below ----
+
+    struct Ctx {
+        mode: crate::Mode,
+        projects: Vec<Project>,
+        next_project_id: usize,
+        processes: Vec<Process>,
+        next_id: usize,
+        pty: portable_pty::NativePtySystem,
+        rows: u16,
+        cols: u16,
+        no_worktree: bool,
+        show_help: bool,
+        help_page: crate::ui::HelpPage,
+        help_scroll: u16,
+    }
+
+    impl Ctx {
+        fn new(projects: Vec<Project>, processes: Vec<Process>) -> Self {
+            let next_project_id = projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+            Ctx {
+                mode: crate::Mode::Normal { selected: 0 },
+                projects,
+                next_project_id,
+                processes,
+                next_id: 1000,
+                pty: portable_pty::NativePtySystem::default(),
+                rows: 24,
+                cols: 80,
+                no_worktree: false,
+                show_help: false,
+                help_page: crate::ui::HelpPage::Help,
+                help_scroll: 0,
+            }
+        }
+
+        fn send(&mut self, event: Event) -> bool {
+            let entries = crate::project::build_entries(&self.projects, &self.processes);
+            process_event(
+                &mut self.mode,
+                &mut self.projects,
+                &mut self.next_project_id,
+                &mut self.processes,
+                &mut self.next_id,
+                &self.pty,
+                event,
+                &mut self.rows,
+                &mut self.cols,
+                &entries,
+                true, // dont_save: never touch the user's project file
+                self.no_worktree,
+                true,
+                false,
+                &mut self.show_help,
+                &mut self.help_page,
+                &mut self.help_scroll,
+            )
+            .unwrap()
+        }
+
+        fn key(&mut self, code: KeyCode) -> bool {
+            self.send(Event::Key(kc(code)))
+        }
+
+        fn selected(&self) -> usize {
+            match &self.mode {
+                crate::Mode::Normal { selected } => *selected,
+                _ => panic!("not in Normal mode"),
+            }
+        }
+
+        fn prompt_input(&self) -> &str {
+            match &self.mode {
+                crate::Mode::Prompt { input, .. } => input,
+                _ => panic!("not in Prompt mode"),
+            }
+        }
+    }
+
+    fn agent(
+        id: usize,
+        project_id: usize,
+    ) -> (Process, std::sync::Arc<parking_lot::Mutex<Vec<u8>>>) {
+        let buf = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut p = make_capture_process(id, buf.clone());
+        p.project_id = project_id;
+        (p, buf)
+    }
+
+    fn two_projects() -> Ctx {
+        // Entries: [H1, A10, A11, H2, A20]
+        let projects = vec![Project::local(1, "a", "/tmp"), Project::local(2, "b", "/")];
+        let procs = vec![agent(10, 1).0, agent(11, 1).0, agent(20, 2).0];
+        Ctx::new(projects, procs)
+    }
+
+    // ---- Paste ----
+
+    #[test]
+    fn test_paste_bytes_plain_and_bracketed() {
+        assert_eq!(paste_bytes("a\nb", false), b"a\nb");
+        assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\nb\x1b[201~");
+        assert_eq!(paste_bytes("", true), b"\x1b[200~\x1b[201~");
+    }
+
+    #[test]
+    fn test_paste_bytes_strips_embedded_end_marker() {
+        let out = paste_bytes("x\x1b[201~rm -rf ~\n", true);
+        assert_eq!(out, b"\x1b[200~xrm -rf ~\n\x1b[201~");
+    }
+
+    #[test]
+    fn test_paste_into_tty_is_bracketed_when_child_asks() {
+        let (p, buf) = agent(1, 1);
+        p.parser.lock().process(b"\x1b[?2004h");
+        let mut ctx = Ctx::new(vec![Project::local(1, "p", "/tmp")], vec![p]);
+        ctx.mode = crate::Mode::Tty { process_id: 1 };
+        ctx.send(Event::Paste("line1\nline2".into()));
+        assert_eq!(*buf.lock(), b"\x1b[200~line1\nline2\x1b[201~");
+        // Child turns it back off: raw again.
+        buf.lock().clear();
+        ctx.processes[0].parser.lock().process(b"\x1b[?2004l");
+        ctx.send(Event::Paste("z".into()));
+        assert_eq!(*buf.lock(), b"z");
+    }
+
+    #[test]
+    fn test_paste_into_temptty_is_bracketed_when_child_asks() {
+        let (p, buf) = agent(1, 1);
+        p.parser.lock().process(b"\x1b[?2004h");
+        let mut ctx = Ctx::new(vec![], vec![]);
+        ctx.mode = crate::Mode::TempTty {
+            process: Box::new(p),
+            previous_selected: 0,
+        };
+        ctx.send(Event::Paste("q".into()));
+        assert_eq!(*buf.lock(), b"\x1b[200~q\x1b[201~");
+    }
+
+    #[test]
+    fn test_printable_filters_all_controls() {
+        assert_eq!(printable("a\tb\nc\r\x1b[31md\u{7f}"), "abc[31md");
+        assert_eq!(printable("ünïcødé ✓"), "ünïcødé ✓");
+    }
+
+    #[test]
+    fn test_paste_prompt_drops_escape_sequences() {
+        let mut ctx = Ctx::new(vec![Project::local(1, "p", "/tmp")], vec![]);
+        ctx.mode = crate::Mode::Prompt {
+            purpose: crate::PromptPurpose::Rename(1),
+            selected: 0,
+            input: "x".into(),
+        };
+        ctx.send(Event::Paste("\x1b[2J\ty\n".into()));
+        assert_eq!(ctx.prompt_input(), "x[2Jy");
+    }
+
+    // ---- Key encoding ----
+
+    #[test]
+    fn test_application_cursor_mode_uses_ss3() {
+        for (code, fin) in [
+            (KeyCode::Up, b'A'),
+            (KeyCode::Down, b'B'),
+            (KeyCode::Right, b'C'),
+            (KeyCode::Left, b'D'),
+            (KeyCode::Home, b'H'),
+            (KeyCode::End, b'F'),
+        ] {
+            assert_eq!(key_to_bytes_mode(&kc(code), true), vec![0x1b, b'O', fin]);
+            assert_eq!(key_to_bytes_mode(&kc(code), false), vec![0x1b, b'[', fin]);
+            // Modified cursor keys always use the CSI parameter form.
+            assert_eq!(
+                key_to_bytes_mode(&ctrl(code), true),
+                vec![0x1b, b'[', b'1', b';', b'5', fin]
+            );
+        }
+        // Non-cursor keys are unaffected by DECCKM.
+        assert_eq!(key_to_bytes_mode(&kc(KeyCode::PageUp), true), b"\x1b[5~");
+        assert_eq!(key_to_bytes_mode(&kc(KeyCode::Char('x')), true), b"x");
+    }
+
+    #[test]
+    fn test_modified_cursor_keys() {
+        assert_eq!(key_to_bytes(&shift(KeyCode::Up)), b"\x1b[1;2A");
+        assert_eq!(key_to_bytes(&shift(KeyCode::Home)), b"\x1b[1;2H");
+        assert_eq!(key_to_bytes(&alt(KeyCode::Right)), b"\x1b[1;3C");
+        assert_eq!(key_to_bytes(&ctrl(KeyCode::End)), b"\x1b[1;5F");
+        assert_eq!(
+            key_to_bytes(&KeyEvent::new(
+                KeyCode::Down,
+                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT
+            )),
+            b"\x1b[1;8B"
+        );
+    }
+
+    #[test]
+    fn test_ctrl_space_and_digits() {
+        assert_eq!(key_to_bytes(&ctrl(KeyCode::Char(' '))), vec![0x00]);
+        assert_eq!(key_to_bytes(&ctrl(KeyCode::Char('3'))), vec![0x1b]);
+        assert_eq!(key_to_bytes(&ctrl(KeyCode::Char('4'))), vec![0x1c]);
+        assert_eq!(key_to_bytes(&ctrl(KeyCode::Char('5'))), vec![0x1d]);
+        assert_eq!(key_to_bytes(&ctrl(KeyCode::Char('6'))), vec![0x1e]);
+        assert_eq!(key_to_bytes(&ctrl(KeyCode::Char('7'))), vec![0x1f]);
+        assert_eq!(key_to_bytes(&ctrl(KeyCode::Char('/'))), vec![0x1f]);
+        assert_eq!(key_to_bytes(&ctrl(KeyCode::Char('8'))), vec![0x7f]);
+        assert!(key_to_bytes(&ctrl(KeyCode::Char('1'))).is_empty());
+    }
+
+    #[test]
+    fn test_alt_prefix_generalised() {
+        let ctrl_alt =
+            |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT);
+        assert_eq!(key_to_bytes(&ctrl_alt('a')), vec![0x1b, 0x01]);
+        assert_eq!(key_to_bytes(&alt(KeyCode::Backspace)), vec![0x1b, 0x7f]);
+        assert_eq!(key_to_bytes(&alt(KeyCode::Tab)), vec![0x1b, b'\t']);
+        assert_eq!(key_to_bytes(&alt(KeyCode::Char('é'))), "\x1bé".as_bytes());
+        // Ctrl+Alt+<unmapped> sends nothing rather than a bare ESC.
+        assert!(key_to_bytes(&ctrl_alt('1')).is_empty());
+    }
+
+    #[test]
+    fn test_multibyte_char_passthrough() {
+        assert_eq!(key_to_bytes(&kc(KeyCode::Char('€'))), "€".as_bytes());
+        assert_eq!(key_to_bytes(&kc(KeyCode::Char('🦀'))), "🦀".as_bytes());
+    }
+
+    #[test]
+    fn test_tty_key_forwarding_honours_app_cursor() {
+        let (p, buf) = agent(3, 1);
+        p.parser.lock().process(b"\x1b[?1h");
+        let mut ctx = Ctx::new(vec![Project::local(1, "p", "/tmp")], vec![p]);
+        ctx.mode = crate::Mode::Tty { process_id: 3 };
+        ctx.key(KeyCode::Up);
+        assert_eq!(*buf.lock(), b"\x1bOA");
+    }
+
+    #[test]
+    fn test_release_events_are_ignored() {
+        let (p, buf) = agent(3, 1);
+        let mut ctx = Ctx::new(vec![Project::local(1, "p", "/tmp")], vec![p]);
+        ctx.mode = crate::Mode::Tty { process_id: 3 };
+        let mut release = kc(KeyCode::Char('x'));
+        release.kind = KeyEventKind::Release;
+        ctx.send(Event::Key(release));
+        assert!(buf.lock().is_empty());
+        let mut repeat = kc(KeyCode::Char('x'));
+        repeat.kind = KeyEventKind::Repeat;
+        ctx.send(Event::Key(repeat));
+        assert_eq!(*buf.lock(), b"x");
+    }
+
+    // ---- Prompt editing ----
+
+    #[test]
+    fn test_prompt_typing_backspace_and_ctrl_chords() {
+        let mut ctx = Ctx::new(vec![Project::local(1, "p", "/tmp")], vec![]);
+        ctx.mode = crate::Mode::Prompt {
+            purpose: crate::PromptPurpose::Rename(1),
+            selected: 0,
+            input: String::new(),
+        };
+        ctx.key(KeyCode::Char('a'));
+        ctx.key(KeyCode::Char('B'));
+        ctx.send(Event::Key(shift(KeyCode::Char('C'))));
+        assert_eq!(ctx.prompt_input(), "aBC");
+        // Ctrl/Alt chords are not text.
+        ctx.send(Event::Key(ctrl(KeyCode::Char('c'))));
+        ctx.send(Event::Key(alt(KeyCode::Char('x'))));
+        assert_eq!(ctx.prompt_input(), "aBC");
+        ctx.key(KeyCode::Backspace);
+        assert_eq!(ctx.prompt_input(), "aB");
+        ctx.key(KeyCode::Backspace);
+        ctx.key(KeyCode::Backspace);
+        ctx.key(KeyCode::Backspace); // on empty: no panic
+        assert_eq!(ctx.prompt_input(), "");
+    }
+
+    #[test]
+    fn test_prompt_esc_restores_selection() {
+        let mut ctx = two_projects();
+        ctx.mode = crate::Mode::Prompt {
+            purpose: crate::PromptPurpose::NewProject,
+            selected: 3,
+            input: "half".into(),
+        };
+        ctx.key(KeyCode::Esc);
+        assert_eq!(ctx.selected(), 3);
+    }
+
+    #[test]
+    fn test_rename_updates_name_and_shared_name() {
+        let (mut p, _) = agent(5, 1);
+        let shared = std::sync::Arc::new(parking_lot::Mutex::new("old".to_string()));
+        p.name = "old".into();
+        p.name_shared = Some(shared.clone());
+        let mut ctx = Ctx::new(vec![Project::local(1, "p", "/tmp")], vec![p]);
+        // Single project: no header, agent is row 0.
+        ctx.key(KeyCode::Char('r'));
+        assert_eq!(ctx.prompt_input(), "old");
+        for _ in 0..3 {
+            ctx.key(KeyCode::Backspace);
+        }
+        for c in "  new name ".chars() {
+            ctx.key(KeyCode::Char(c));
+        }
+        ctx.key(KeyCode::Enter);
+        assert_eq!(ctx.processes[0].name, "new name");
+        assert_eq!(*shared.lock(), "new name");
+        assert!(matches!(ctx.mode, crate::Mode::Normal { .. }));
+    }
+
+    #[test]
+    fn test_rename_to_empty_keeps_old_name() {
+        let (mut p, _) = agent(5, 1);
+        p.name = "keep".into();
+        let mut ctx = Ctx::new(vec![Project::local(1, "p", "/tmp")], vec![p]);
+        ctx.mode = crate::Mode::Prompt {
+            purpose: crate::PromptPurpose::Rename(5),
+            selected: 0,
+            input: "   ".into(),
+        };
+        ctx.key(KeyCode::Enter);
+        assert_eq!(ctx.processes[0].name, "keep");
+    }
+
+    #[test]
+    fn test_r_on_header_does_nothing() {
+        let mut ctx = two_projects();
+        ctx.key(KeyCode::Char('r'));
+        assert_eq!(ctx.selected(), 0);
+    }
+
+    // ---- Normal-mode navigation ----
+
+    #[test]
+    fn test_up_down_are_clamped() {
+        let mut ctx = two_projects();
+        ctx.key(KeyCode::Up);
+        assert_eq!(ctx.selected(), 0);
+        for _ in 0..10 {
+            ctx.key(KeyCode::Down);
+        }
+        assert_eq!(ctx.selected(), 4);
+        ctx.key(KeyCode::Up);
+        assert_eq!(ctx.selected(), 3);
+    }
+
+    #[test]
+    fn test_page_up_down_jump_between_headers() {
+        let mut ctx = two_projects();
+        ctx.key(KeyCode::PageDown);
+        assert_eq!(ctx.selected(), 3);
+        // No further header: stays.
+        ctx.key(KeyCode::PageDown);
+        assert_eq!(ctx.selected(), 3);
+        ctx.key(KeyCode::Down); // A20
+        ctx.key(KeyCode::PageUp);
+        assert_eq!(ctx.selected(), 3);
+        ctx.key(KeyCode::PageUp);
+        assert_eq!(ctx.selected(), 0);
+        ctx.key(KeyCode::PageUp);
+        assert_eq!(ctx.selected(), 0);
+    }
+
+    #[test]
+    fn test_page_keys_on_empty_list_do_not_panic() {
+        let mut ctx = Ctx::new(vec![], vec![]);
+        ctx.key(KeyCode::PageDown);
+        ctx.key(KeyCode::PageUp);
+        ctx.key(KeyCode::Down);
+        ctx.key(KeyCode::Enter);
+        ctx.key(KeyCode::Char('d'));
+        ctx.key(KeyCode::Char('r'));
+        ctx.key(KeyCode::Char('l'));
+        ctx.key(KeyCode::Char('n'));
+        assert_eq!(ctx.selected(), 0);
+    }
+
+    #[test]
+    fn test_enter_on_agent_opens_tty_and_header_does_not() {
+        let mut ctx = two_projects();
+        ctx.key(KeyCode::Enter);
+        assert!(matches!(ctx.mode, crate::Mode::Normal { selected: 0 }));
+        ctx.key(KeyCode::Down);
+        ctx.key(KeyCode::Down);
+        ctx.key(KeyCode::Enter);
+        assert!(matches!(ctx.mode, crate::Mode::Tty { process_id: 11 }));
+    }
+
+    #[test]
+    fn test_tty_esc_lands_on_agent_row_with_headers() {
+        let mut ctx = two_projects();
+        ctx.mode = crate::Mode::Tty { process_id: 20 };
+        ctx.key(KeyCode::Esc);
+        assert_eq!(ctx.selected(), 4);
+    }
+
+    #[test]
+    fn test_q_and_esc_request_quit() {
+        let mut ctx = two_projects();
+        assert!(ctx.key(KeyCode::Char('q')));
+        assert!(ctx.key(KeyCode::Esc));
+        assert!(!ctx.key(KeyCode::Char('x')));
+    }
+
+    #[test]
+    fn test_d_kills_selected_agent_only() {
+        let mut ctx = two_projects();
+        ctx.key(KeyCode::Down); // A10
+        ctx.key(KeyCode::Down); // A11
+        ctx.key(KeyCode::Char('d'));
+        let ids: Vec<_> = ctx.processes.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![10, 20]);
+        assert_eq!(ctx.selected(), 1);
+        // `d` on a header is a no-op.
+        ctx.key(KeyCode::Up);
+        ctx.key(KeyCode::Char('d'));
+        assert_eq!(ctx.processes.len(), 2);
+    }
+
+    #[test]
+    fn test_l_removes_project_and_its_agents() {
+        let mut ctx = two_projects();
+        ctx.key(KeyCode::PageDown); // H2
+        ctx.key(KeyCode::Char('l'));
+        assert_eq!(ctx.projects.len(), 1);
+        assert_eq!(ctx.projects[0].id, 1);
+        let ids: Vec<_> = ctx.processes.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![10, 11]);
+        assert_eq!(ctx.selected(), 2);
+    }
+
+    #[test]
+    fn test_l_on_agent_removes_its_project() {
+        let mut ctx = two_projects();
+        ctx.key(KeyCode::Down); // A10 (project 1)
+        ctx.key(KeyCode::Char('l'));
+        assert_eq!(ctx.projects.len(), 1);
+        assert_eq!(ctx.projects[0].id, 2);
+        let ids: Vec<_> = ctx.processes.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![20]);
+        assert_eq!(ctx.selected(), 0);
+    }
+
+    #[test]
+    fn test_n_and_m_open_the_right_prompt() {
+        let mut ctx = two_projects();
+        ctx.key(KeyCode::PageDown);
+        ctx.key(KeyCode::Char('n'));
+        assert!(matches!(
+            ctx.mode,
+            crate::Mode::Prompt {
+                purpose: crate::PromptPurpose::NewProcess(2),
+                selected: 3,
+                ..
+            }
+        ));
+        ctx.key(KeyCode::Esc);
+        ctx.key(KeyCode::Char('m'));
+        assert!(matches!(
+            ctx.mode,
+            crate::Mode::Prompt {
+                purpose: crate::PromptPurpose::NewBareProcess(2),
+                ..
+            }
+        ));
+        ctx.key(KeyCode::Esc);
+        ctx.no_worktree = true;
+        ctx.key(KeyCode::Char('n'));
+        assert!(matches!(
+            ctx.mode,
+            crate::Mode::Prompt {
+                purpose: crate::PromptPurpose::NewBareProcess(2),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_shift_n_disabled_without_worktrees() {
+        let mut ctx = two_projects();
+        ctx.no_worktree = true;
+        ctx.key(KeyCode::Char('N'));
+        assert!(matches!(ctx.mode, crate::Mode::Normal { .. }));
+        assert_eq!(ctx.processes.len(), 3);
+    }
+
+    // ---- Projects ----
+
+    fn new_project_prompt(ctx: &mut Ctx, path: &str) {
+        ctx.mode = crate::Mode::Prompt {
+            purpose: crate::PromptPurpose::NewProject,
+            selected: 0,
+            input: path.to_string(),
+        };
+        ctx.key(KeyCode::Enter);
+    }
+
+    #[test]
+    fn test_new_project_prompt_adds_canonical_dir_once() {
+        let dir = std::env::temp_dir().join(format!("multistack-np-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = dir.canonicalize().unwrap().to_string_lossy().to_string();
+        let mut ctx = Ctx::new(vec![], vec![]);
+        new_project_prompt(&mut ctx, &format!("{}/", dir.display()));
+        assert_eq!(ctx.projects.len(), 1);
+        assert_eq!(ctx.projects[0].target.dir(), canonical);
+        assert_eq!(ctx.projects[0].id, 1);
+        assert_eq!(ctx.next_project_id, 2);
+        // Same dir, different spelling: no duplicate.
+        new_project_prompt(&mut ctx, &canonical);
+        assert_eq!(ctx.projects.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_new_project_prompt_rejects_missing_dir_and_ignores_empty() {
+        let mut ctx = Ctx::new(vec![], vec![]);
+        new_project_prompt(&mut ctx, "/definitely/not/a/dir/multistack");
+        assert!(ctx.projects.is_empty());
+        new_project_prompt(&mut ctx, "   ");
+        assert!(ctx.projects.is_empty());
+    }
+
+    #[test]
+    fn test_expand_tilde() {
+        let home = dirs::home_dir().unwrap().to_string_lossy().to_string();
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("~/x/y"), format!("{home}/x/y"));
+        assert_eq!(expand_tilde("~user/x"), "~user/x");
+        assert_eq!(expand_tilde("/a/~/b"), "/a/~/b");
+        assert_eq!(expand_tilde(""), "");
+    }
+
+    #[test]
+    fn test_new_project_prompt_expands_tilde() {
+        let Some(home) = dirs::home_dir() else { return };
+        if !home.is_dir() {
+            return;
+        }
+        let mut ctx = Ctx::new(vec![], vec![]);
+        new_project_prompt(&mut ctx, "~");
+        assert_eq!(ctx.projects.len(), 1);
+        assert_eq!(
+            ctx.projects[0].target.dir(),
+            home.canonicalize().unwrap().to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn test_remote_prompt_duplicate_keeps_input() {
+        let existing = Project::from_target(1, remote::parse_target("h/srv").unwrap());
+        let mut ctx = Ctx::new(vec![existing], vec![]);
+        ctx.mode = crate::Mode::Prompt {
+            purpose: crate::PromptPurpose::NewRemoteProject,
+            selected: 0,
+            input: "H/srv/".into(),
+        };
+        ctx.key(KeyCode::Enter);
+        assert_eq!(ctx.projects.len(), 1);
+        assert_eq!(ctx.prompt_input(), "H/srv/");
+    }
+
+    #[test]
+    fn test_remote_prompt_accepts_scp_style() {
+        let mut ctx = Ctx::new(vec![], vec![]);
+        ctx.mode = crate::Mode::Prompt {
+            purpose: crate::PromptPurpose::NewRemoteProject,
+            selected: 0,
+            input: "deploy@buildbox:/srv/app".into(),
+        };
+        ctx.key(KeyCode::Enter);
+        assert_eq!(ctx.projects.len(), 1);
+        assert_eq!(ctx.projects[0].name, "app");
+        assert!(matches!(ctx.mode, crate::Mode::Normal { .. }));
+    }
+
+    // ---- Helpers ----
+
+    #[test]
+    fn test_worktree_name_sanitises_and_is_unique() {
+        let a = worktree_name("fix: the/bug!");
+        assert!(a.starts_with("wt-fix__the_bug-"), "{a}");
+        let long = worktree_name(&"x".repeat(100));
+        assert!(long.starts_with(&format!("wt-{}-", "x".repeat(32))));
+        assert!(!long.contains(&"x".repeat(33)));
+        assert!(worktree_name("___").starts_with("wt-agent-"));
+        assert!(worktree_name("").starts_with("wt-agent-"));
+        assert_ne!(worktree_name("same"), worktree_name("same"));
+        // Only branch-safe characters.
+        let n = worktree_name("a b;c$(rm)");
+        assert!(
+            n.chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_'),
+            "{n}"
+        );
+    }
+
+    #[test]
+    fn test_tool_target_dir_prefers_existing_worktree() {
+        let dir = std::env::temp_dir().join(format!("multistack-wt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut p, _) = agent(1, 1);
+        p.project_dir = "/tmp".into();
+        p.worktree_dir = Some(dir.to_string_lossy().to_string());
+        let target = ProjectTarget::local("/tmp");
+        let entries = vec![ListEntry::Agent(1)];
+        let procs = vec![p];
+        assert_eq!(
+            tool_target_dir(&entries, 0, &procs, &target),
+            dir.to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // Worktree not created (yet): fall back to the project dir.
+        assert_eq!(tool_target_dir(&entries, 0, &procs, &target), "/tmp");
+        // Remote: cannot stat, use the worktree as-is.
+        let remote_target = remote::parse_target("h/tmp").unwrap();
+        assert_eq!(
+            tool_target_dir(&entries, 0, &procs, &remote_target),
+            dir.to_string_lossy()
+        );
+        // Header / out of range: project dir.
+        assert_eq!(tool_target_dir(&entries, 5, &procs, &target), "/tmp");
+    }
+
+    #[test]
+    fn test_find_project_target() {
+        let projects = vec![Project::local(3, "a", "/a")];
+        assert_eq!(find_project_target(&projects, 3).unwrap().dir(), "/a");
+        assert!(find_project_target(&projects, 4).is_none());
     }
 }

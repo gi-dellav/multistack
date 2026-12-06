@@ -409,7 +409,12 @@ pub async fn write_msg<S>(stream: &mut S, payload: &[u8]) -> std::io::Result<()>
 where
     S: tokio::io::AsyncWriteExt + Unpin,
 {
-    let len = u32::try_from(payload.len()).map_err(std::io::Error::other)?;
+    // Refuse what the peer's `read_msg` would reject: it drops the whole
+    // connection on an oversized length, so sending one is never useful.
+    let len = u32::try_from(payload.len())
+        .ok()
+        .filter(|len| *len <= MAX_MSG_LEN)
+        .ok_or_else(|| std::io::Error::other("attach message too large"))?;
     stream.write_all(&len.to_le_bytes()).await?;
     stream.write_all(payload).await?;
     Ok(())
@@ -540,5 +545,207 @@ mod tests {
         assert_eq!(ServerMsg::decode(&[]), None);
         assert_eq!(ServerMsg::decode(&[0x99]), None);
         assert_eq!(ServerMsg::decode(&[S_EVICTED, 0x00]), None);
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn framing_roundtrip_over_duplex() {
+        rt().block_on(async {
+            let (mut a, mut b) = tokio::io::duplex(1 << 16);
+            write_msg(&mut a, b"one").await.unwrap();
+            write_msg(&mut a, b"").await.unwrap();
+            write_msg(&mut a, &[7u8; 5000]).await.unwrap();
+            assert_eq!(read_msg(&mut b).await.unwrap(), Some(b"one".to_vec()));
+            assert_eq!(read_msg(&mut b).await.unwrap(), Some(Vec::new()));
+            assert_eq!(read_msg(&mut b).await.unwrap(), Some(vec![7u8; 5000]));
+            drop(a);
+            assert_eq!(read_msg(&mut b).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn read_msg_truncated_payload_is_eof() {
+        rt().block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let (mut a, mut b) = tokio::io::duplex(64);
+            a.write_all(&10u32.to_le_bytes()).await.unwrap();
+            a.write_all(b"abc").await.unwrap();
+            drop(a);
+            assert_eq!(read_msg(&mut b).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn read_msg_partial_length_prefix_is_eof() {
+        rt().block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let (mut a, mut b) = tokio::io::duplex(64);
+            a.write_all(&[1, 0]).await.unwrap();
+            drop(a);
+            assert_eq!(read_msg(&mut b).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn read_msg_rejects_oversized_length() {
+        rt().block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let (mut a, mut b) = tokio::io::duplex(64);
+            a.write_all(&(MAX_MSG_LEN + 1).to_le_bytes()).await.unwrap();
+            assert!(read_msg(&mut b).await.is_err());
+        });
+    }
+
+    #[test]
+    fn write_msg_refuses_what_the_peer_would_reject() {
+        rt().block_on(async {
+            let (mut a, _b) = tokio::io::duplex(64);
+            let big = vec![0u8; MAX_MSG_LEN as usize + 1];
+            assert!(write_msg(&mut a, &big).await.is_err());
+        });
+    }
+
+    #[test]
+    fn every_keycode_variant_roundtrips() {
+        use crossterm::event::{MediaKeyCode as M, ModifierKeyCode as Mk};
+        let mut codes = vec![
+            KeyCode::Backspace,
+            KeyCode::Enter,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Delete,
+            KeyCode::Insert,
+            KeyCode::Null,
+            KeyCode::Esc,
+            KeyCode::CapsLock,
+            KeyCode::ScrollLock,
+            KeyCode::NumLock,
+            KeyCode::PrintScreen,
+            KeyCode::Pause,
+            KeyCode::Menu,
+            KeyCode::KeypadBegin,
+            KeyCode::F(0),
+            KeyCode::F(255),
+            KeyCode::Char('\0'),
+            KeyCode::Char('🦀'),
+            KeyCode::Char(char::MAX),
+        ];
+        for m in [
+            M::Play,
+            M::Pause,
+            M::PlayPause,
+            M::Reverse,
+            M::Stop,
+            M::FastForward,
+            M::Rewind,
+            M::TrackNext,
+            M::TrackPrevious,
+            M::Record,
+            M::LowerVolume,
+            M::RaiseVolume,
+            M::MuteVolume,
+        ] {
+            codes.push(KeyCode::Media(m));
+        }
+        for m in [
+            Mk::LeftShift,
+            Mk::LeftControl,
+            Mk::LeftAlt,
+            Mk::LeftSuper,
+            Mk::LeftHyper,
+            Mk::LeftMeta,
+            Mk::RightShift,
+            Mk::RightControl,
+            Mk::RightAlt,
+            Mk::RightSuper,
+            Mk::RightHyper,
+            Mk::RightMeta,
+            Mk::IsoLevel3Shift,
+            Mk::IsoLevel5Shift,
+        ] {
+            codes.push(KeyCode::Modifier(m));
+        }
+        for code in codes {
+            for kind in [
+                KeyEventKind::Press,
+                KeyEventKind::Repeat,
+                KeyEventKind::Release,
+            ] {
+                let key = KeyEvent::new_with_kind_and_state(
+                    code,
+                    KeyModifiers::all(),
+                    kind,
+                    KeyEventState::all(),
+                );
+                let msg = ClientMsg::Key(key);
+                assert_eq!(ClientMsg::decode(&msg.encode()), Some(msg), "{code:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_rejects_truncated_and_trailing_key_bytes() {
+        let enc = ClientMsg::Key(kc(KeyCode::Char('a'))).encode();
+        for cut in 1..enc.len() {
+            assert_eq!(ClientMsg::decode(&enc[..cut]), None, "cut at {cut}");
+        }
+        let mut extra = enc.clone();
+        extra.push(0);
+        assert_eq!(ClientMsg::decode(&extra), None);
+    }
+
+    #[test]
+    fn decode_rejects_invalid_fields() {
+        // Invalid char (surrogate).
+        let mut bad_char = vec![C_KEY, KC_CHAR];
+        bad_char.extend_from_slice(&0xD800u32.to_le_bytes());
+        bad_char.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(ClientMsg::decode(&bad_char), None);
+        // Unknown media / modifier / kind / keycode.
+        assert_eq!(ClientMsg::decode(&[C_KEY, KC_MEDIA, 200, 0, 0, 0]), None);
+        assert_eq!(ClientMsg::decode(&[C_KEY, KC_MODIFIER, 200, 0, 0, 0]), None);
+        assert_eq!(ClientMsg::decode(&[C_KEY, KC_ENTER, 0, 9, 0]), None);
+        assert_eq!(ClientMsg::decode(&[C_KEY, 99, 0, 0, 0]), None);
+        // Unknown modifier bits.
+        assert_eq!(ClientMsg::decode(&[C_KEY, KC_ENTER, 0xff, 0, 0]), None);
+        // Resize/Hello must be exactly 4 bytes.
+        assert_eq!(ClientMsg::decode(&[C_RESIZE, 1, 2, 3]), None);
+        assert_eq!(ClientMsg::decode(&[C_HELLO, 1, 2, 3, 4, 5]), None);
+        // Paste must be UTF-8.
+        assert_eq!(ClientMsg::decode(&[C_PASTE, 0xff]), None);
+        assert_eq!(ClientMsg::decode(&[]), None);
+        assert_eq!(ServerMsg::decode(&[]), None);
+        assert_eq!(ServerMsg::decode(&[S_EVICTED, 1]), None);
+        assert_eq!(ServerMsg::decode(&[S_BYE, 1]), None);
+        assert_eq!(ServerMsg::decode(&[0x7f]), None);
+    }
+
+    #[test]
+    fn paste_and_frame_edge_payloads() {
+        for text in ["", "multi\nline\r\n", "\x1b[201~", "ünï"] {
+            let msg = ClientMsg::Paste(text.into());
+            assert_eq!(ClientMsg::decode(&msg.encode()), Some(msg));
+        }
+        let msg = ServerMsg::Frame(Vec::new());
+        assert_eq!(ServerMsg::decode(&msg.encode()), Some(msg));
+        let msg = ClientMsg::Resize {
+            cols: u16::MAX,
+            rows: 0,
+        };
+        assert_eq!(ClientMsg::decode(&msg.encode()), Some(msg));
     }
 }

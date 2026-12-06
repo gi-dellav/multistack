@@ -483,8 +483,16 @@ pub fn render<W: Write>(
 
 /// Centered rectangle of fixed size, clamped to the available area.
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
-    let w = width.min(area.width.saturating_sub(2)).max(10);
-    let h = height.min(area.height.saturating_sub(2)).max(6);
+    // Prefer a 1-cell margin and a 10x6 minimum, but never exceed the area
+    // itself: on a tiny terminal the popup shrinks to fit.
+    let w = width
+        .min(area.width.saturating_sub(2))
+        .max(10)
+        .min(area.width);
+    let h = height
+        .min(area.height.saturating_sub(2))
+        .max(6)
+        .min(area.height);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     Rect::new(x, y, w, h)
@@ -2400,5 +2408,412 @@ mod tests {
         // Blocked is its own bucket, not "waiting to start" and not "working".
         assert_eq!(blocked, 1);
         assert_eq!(waiting, 0);
+    }
+
+    fn text_of(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn draw_normal(
+        projects: &[crate::project::Project],
+        processes: &[Process],
+        selected: usize,
+        confirm_quit: bool,
+        w: u16,
+        h: u16,
+    ) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let entries = crate::project::build_entries(projects, processes);
+        render_normal(
+            &mut terminal,
+            &entries,
+            projects,
+            processes,
+            selected,
+            h,
+            w,
+            confirm_quit,
+            false,
+            true,
+            false,
+            HelpPage::Help,
+            0,
+        )
+        .unwrap();
+        text_of(&terminal)
+    }
+
+    #[test]
+    fn test_centered_rect_always_fits_and_centers() {
+        for aw in 0..30u16 {
+            for ah in 0..15u16 {
+                let area = Rect::new(3, 2, aw, ah);
+                for (w, h) in [(0, 0), (5, 3), (20, 8), (100, 100)] {
+                    let r = centered_rect(area, w, h);
+                    assert!(r.x >= area.x && r.y >= area.y, "{area:?} {r:?}");
+                    assert!(r.right() <= area.right(), "{area:?} {w}x{h} -> {r:?}");
+                    assert!(r.bottom() <= area.bottom(), "{area:?} {w}x{h} -> {r:?}");
+                }
+            }
+        }
+        let r = centered_rect(Rect::new(0, 0, 80, 24), 20, 10);
+        assert_eq!(r, Rect::new(30, 7, 20, 10));
+        // Minimum size when there is room.
+        let r = centered_rect(Rect::new(0, 0, 80, 24), 1, 1);
+        assert_eq!((r.width, r.height), (10, 6));
+    }
+
+    #[test]
+    fn test_render_failed_agent_shows_reason_and_log_tail() {
+        let projects = vec![crate::project::Project::local(1, "proj", "/tmp")];
+        let proc = make_proc_with_content(b"first\r\nfatal: kaboom\r\n", 24, 80);
+        proc.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        *proc.exit_code.lock() = Some(2);
+        let text = draw_normal(&projects, std::slice::from_ref(&proc), 0, false, 80, 24);
+        assert!(text.contains("failed: exit code 2"), "{text}");
+        assert!(text.contains("fatal: kaboom"), "{text}");
+        assert!(text.contains("(exit code 2)"), "inline reason: {text}");
+        assert!(text.contains("Enter: full log"), "{text}");
+    }
+
+    #[test]
+    fn test_render_failed_agent_without_output() {
+        let projects = vec![crate::project::Project::local(1, "proj", "/tmp")];
+        let proc = make_proc_with_content(b"", 24, 80);
+        *proc.exit_signal.lock() = Some("SIGKILL".into());
+        let text = draw_normal(&projects, std::slice::from_ref(&proc), 0, false, 80, 24);
+        assert!(text.contains("killed by SIGKILL"), "{text}");
+        assert!(text.contains("(no output captured)"), "{text}");
+    }
+
+    #[test]
+    fn test_render_clean_agent_has_no_error_pane() {
+        let projects = vec![crate::project::Project::local(1, "proj", "/tmp")];
+        let proc = make_proc_with_content(b"ok\r\n", 24, 80);
+        *proc.exit_code.lock() = Some(0);
+        let text = draw_normal(&projects, std::slice::from_ref(&proc), 0, false, 80, 24);
+        assert!(!text.contains("failed:"), "{text}");
+        assert!(text.contains("[ ] test"), "{text}");
+    }
+
+    #[test]
+    fn test_render_project_headers_and_remote_location() {
+        let projects = vec![
+            crate::project::Project::local(1, "loc", "/tmp/loc"),
+            crate::project::Project::from_target(
+                2,
+                crate::remote::parse_target("deploy@box:2222/srv/app").unwrap(),
+            ),
+        ];
+        let text = draw_normal(&projects, &[], 0, false, 100, 24);
+        assert!(text.contains("Project: loc (/tmp/loc)"), "{text}");
+        assert!(
+            text.contains("Project: app (ssh://deploy@box:2222/srv/app)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn test_render_empty_list_placeholder() {
+        let text = draw_normal(&[], &[], 0, false, 80, 24);
+        assert!(text.contains("(no processes)"));
+        // Footer shows key hints, narrow screens get the short version.
+        assert!(text.contains("n: new"));
+        let text = draw_normal(&[], &[], 0, false, 30, 10);
+        assert!(text.contains("n:new"));
+    }
+
+    #[test]
+    fn test_render_status_prefix_and_timer() {
+        let projects = vec![crate::project::Project::local(1, "proj", "/tmp")];
+        let proc = make_proc_with_content(b"", 24, 80);
+        proc.status.store(
+            crate::status::STATUS_FINISHED,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        proc.active_ms
+            .store(65_000, std::sync::atomic::Ordering::SeqCst);
+        let text = draw_normal(&projects, std::slice::from_ref(&proc), 0, false, 80, 24);
+        assert!(text.contains("[✓] test  1:05"), "{text}");
+    }
+
+    #[test]
+    fn test_quit_overlay_messages() {
+        let projects = vec![crate::project::Project::local(1, "proj", "/tmp")];
+        let text = draw_normal(&projects, &[], 0, true, 80, 24);
+        assert!(text.contains("Quit Multistack?"), "{text}");
+        assert!(text.contains("Nothing running"), "{text}");
+        assert!(text.contains("1 project • 0 agents"), "{text}");
+        let proc = make_proc_with_content(b"", 24, 80);
+        let text = draw_normal(&projects, std::slice::from_ref(&proc), 0, true, 80, 24);
+        assert!(text.contains("quitting kills running agents"), "{text}");
+        assert!(text.contains("1 agent (1 running)"), "{text}");
+        assert!(text.contains("Enter: quit   Esc: stay"), "{text}");
+    }
+
+    #[test]
+    fn test_quit_counts_dead_finished_and_unknown() {
+        use std::sync::atomic::Ordering;
+        let a = make_proc_with_content(b"", 24, 80);
+        a.alive.store(false, Ordering::SeqCst);
+        a.status.store(crate::status::STATUS_DEAD, Ordering::SeqCst);
+        let b = make_proc_with_content(b"", 24, 80);
+        b.alive.store(false, Ordering::SeqCst);
+        b.status
+            .store(crate::status::STATUS_FINISHED, Ordering::SeqCst);
+        let c = make_proc_with_content(b"", 24, 80);
+        c.status.store(250, Ordering::SeqCst);
+        let (total, running, working, waiting, blocked, finished, dead, conflict) =
+            quit_counts(&[a, b, c]);
+        assert_eq!(
+            (
+                total, running, working, waiting, blocked, finished, dead, conflict
+            ),
+            (3, 1, 0, 1, 0, 1, 1, 0)
+        );
+    }
+
+    #[test]
+    fn test_render_prompt_labels() {
+        use crate::PromptPurpose as P;
+        let projects = vec![crate::project::Project::local(1, "proj", "/tmp")];
+        for (purpose, label) in [
+            (P::NewProcess(1), "new name: abc_"),
+            (P::NewBareProcess(1), "new name: abc_"),
+            (P::NewProject, "project dir: abc_"),
+            (
+                P::NewRemoteProject,
+                "remote ([user@]host[:port]/path): abc_",
+            ),
+            (P::Rename(1), "rename: abc_"),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            render_prompt(
+                &mut terminal,
+                &[],
+                &projects,
+                &[],
+                0,
+                &purpose,
+                "abc",
+                24,
+                80,
+                false,
+                HelpPage::Help,
+                0,
+                false,
+                true,
+            )
+            .unwrap();
+            assert!(text_of(&terminal).contains(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn test_help_overlay_footer_shows_scroll_position() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        render_normal(
+            &mut terminal,
+            &[],
+            &[],
+            &[],
+            0,
+            20,
+            80,
+            false,
+            false,
+            true,
+            true,
+            HelpPage::Help,
+            3,
+        )
+        .unwrap();
+        let text = text_of(&terminal);
+        assert!(text.contains("Help (2/2)"), "{text}");
+        assert!(text.contains("• 4/"), "scroll counter: {text}");
+    }
+
+    #[test]
+    fn test_help_content_no_worktree_variants() {
+        let flat = |lines: Vec<Line>| -> String {
+            lines
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let with = flat(help_content(false));
+        let without = flat(help_content(true));
+        assert!(with.contains("N (shift-n)"));
+        assert!(!without.contains("N (shift-n)"));
+        assert!(without.contains("N is disabled"));
+        // The --remote example in the help must actually parse.
+        let example = with
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("--remote="))
+            .map(|w| w.trim_end_matches(';'))
+            .expect("help shows a --remote example");
+        assert!(
+            crate::remote::parse_target(example).is_ok(),
+            "help example {example:?} must be accepted"
+        );
+    }
+
+    /// `Write` sink whose bytes stay inspectable after the backend owns it.
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn crossterm_terminal(w: u16, h: u16) -> (Terminal<CrosstermBackend<SharedBuf>>, SharedBuf) {
+        let sink = SharedBuf::default();
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, w, h)),
+        };
+        let terminal =
+            Terminal::with_options(CrosstermBackend::new(sink.clone()), options).unwrap();
+        (terminal, sink)
+    }
+
+    #[test]
+    fn test_render_dispatches_tty_for_missing_process() {
+        let (mut terminal, sink) = crossterm_terminal(80, 24);
+        let mode = crate::Mode::Tty { process_id: 999 };
+        render(
+            &mut terminal,
+            &mode,
+            &[],
+            &[],
+            &[],
+            24,
+            80,
+            false,
+            false,
+            true,
+            false,
+            HelpPage::Help,
+            0,
+        )
+        .unwrap();
+        assert!(sink.0.lock().is_empty());
+    }
+
+    #[test]
+    fn test_render_tty_writes_modes_then_content() {
+        let (mut terminal, sink) = crossterm_terminal(20, 10);
+        let proc = make_proc_with_content(b"\x1b[?2004hprompt>", 10, 20);
+        render_tty(&mut terminal, &proc, 10, 20).unwrap();
+        let out = sink.0.lock().clone();
+        let mode_pos = out.windows(8).position(|w| w == b"\x1b[?2004h").unwrap();
+        let text_pos = out.windows(7).position(|w| w == b"prompt>").unwrap();
+        assert!(mode_pos < text_pos);
+        // Idle tick: nothing more is written.
+        render_tty(&mut terminal, &proc, 10, 20).unwrap();
+        assert_eq!(sink.0.lock().len(), out.len());
+    }
+
+    #[test]
+    fn test_enter_and_exit_tty_real_framing() {
+        let (mut terminal, sink) = crossterm_terminal(20, 10);
+        let proc = make_proc_with_content(b"inside", 10, 20);
+        enter_tty_real(&mut terminal, &proc).unwrap();
+        let out = sink.0.lock().clone();
+        let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        assert!(has(&out, b"\x1b[?2026h"), "begin synchronized update");
+        assert!(has(&out, b"\x1b[?2026l"), "end synchronized update");
+        assert!(has(&out, b"inside"), "first frame painted immediately");
+        assert!(proc.prev_screen.lock().is_some());
+        sink.0.lock().clear();
+        exit_tty_real(&mut terminal, &proc).unwrap();
+        let out = sink.0.lock().clone();
+        assert!(proc.prev_screen.lock().is_none());
+        assert!(has(&out, b"\x1b[?2004h"), "TUI input modes restored");
+        assert!(has(&out, b"\x1b[2J"), "screen wiped");
+    }
+
+    #[test]
+    fn test_exit_temp_tty_real_drops_cache() {
+        let (mut terminal, _sink) = crossterm_terminal(20, 10);
+        let proc = make_proc_with_content(b"x", 10, 20);
+        let _ = tty_output(&proc);
+        exit_temp_tty_real(&mut terminal, &proc.prev_screen).unwrap();
+        assert!(proc.prev_screen.lock().is_none());
+    }
+
+    #[test]
+    fn test_force_full_repaint_drops_temptty_cache() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        let temp = make_proc_with_content(b"x", 10, 20);
+        let _ = tty_output(&temp);
+        assert!(temp.prev_screen.lock().is_some());
+        let mode = crate::Mode::TempTty {
+            process: Box::new(temp),
+            previous_selected: 0,
+        };
+        force_full_repaint(&mut terminal, &mode, &[]);
+        if let crate::Mode::TempTty { process, .. } = &mode {
+            assert!(process.prev_screen.lock().is_none());
+        }
+    }
+
+    #[test]
+    fn test_restore_tui_input_modes_resets_everything() {
+        let sink = SharedBuf::default();
+        let mut backend = CrosstermBackend::new(sink.clone());
+        restore_tui_input_modes(&mut backend).unwrap();
+        let out = sink.0.lock().clone();
+        for seq in [
+            &b"\x1b[?1l"[..],
+            b"\x1b>",
+            b"\x1b[?1000l",
+            b"\x1b[?1002l",
+            b"\x1b[?1003l",
+            b"\x1b[?1006l",
+            b"\x1b[?2004h",
+            b"\x1b[?25h",
+        ] {
+            assert!(out.windows(seq.len()).any(|w| w == seq), "{seq:?}");
+        }
+    }
+
+    #[test]
+    fn test_tty_input_mode_bytes_app_keypad_and_cursor_hide() {
+        let proc = make_proc_with_content(b"\x1b=\x1b[?25l", 5, 10);
+        let screen = proc.parser.lock().screen().clone();
+        let modes = tty_input_mode_bytes(&screen, None);
+        assert!(modes.windows(2).any(|w| w == b"\x1b="));
+        assert!(modes.windows(6).any(|w| w == b"\x1b[?25l"));
+        // Diff against itself: nothing.
+        assert!(tty_input_mode_bytes(&screen, Some(&screen)).is_empty());
+        // Diff from a plain screen: only the transitions.
+        let plain = make_proc_with_content(b"", 5, 10);
+        let plain_screen = plain.parser.lock().screen().clone();
+        let diff = tty_input_mode_bytes(&screen, Some(&plain_screen));
+        assert_eq!(diff, b"\x1b=\x1b[?25l");
+    }
+
+    #[test]
+    fn test_tty_input_mode_bytes_sgr_mouse_encoding() {
+        let proc = make_proc_with_content(b"\x1b[?1002h\x1b[?1006h", 5, 10);
+        let screen = proc.parser.lock().screen().clone();
+        let full = tty_input_mode_bytes(&screen, None);
+        assert!(full.windows(8).any(|w| w == b"\x1b[?1002h"));
+        assert!(full.windows(8).any(|w| w == b"\x1b[?1006h"));
     }
 }

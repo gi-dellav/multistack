@@ -210,4 +210,69 @@ mod tests {
         assert!(is_agent(&entries, 1));
         assert!(!is_agent(&entries, 5));
     }
+
+    #[test]
+    fn test_build_entries_skips_orphan_agents() {
+        let projects = vec![make_proj(1, "a")];
+        let processes = vec![make_proc(10, 1), make_proc(11, 99)];
+        let entries = build_entries(&projects, &processes);
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(entries[0], ListEntry::Agent(10)));
+    }
+
+    #[test]
+    fn test_build_entries_follows_project_order_not_process_order() {
+        let projects = vec![make_proj(2, "b"), make_proj(1, "a")];
+        let processes = vec![make_proc(10, 1), make_proc(20, 2), make_proc(11, 1)];
+        let entries = build_entries(&projects, &processes);
+        let ids: Vec<String> = entries
+            .iter()
+            .map(|e| match e {
+                ListEntry::ProjectHeader(p) => format!("H{p}"),
+                ListEntry::Agent(a) => format!("A{a}"),
+            })
+            .collect();
+        assert_eq!(ids, vec!["H2", "A20", "H1", "A10", "A11"]);
+    }
+
+    #[test]
+    fn test_build_entries_mixed_local_and_remote() {
+        let projects = vec![make_proj(1, "a"), make_remote(2, "r")];
+        let entries = build_entries(&projects, &[make_proc(5, 2)]);
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(entries[2], ListEntry::Agent(5)));
+    }
+
+    #[test]
+    fn test_resolve_project_every_row() {
+        let projects = vec![make_proj(1, "a"), make_proj(2, "b"), make_proj(3, "c")];
+        let processes = vec![make_proc(10, 1), make_proc(30, 3), make_proc(31, 3)];
+        // [H1, A10, H2, H3, A30, A31]
+        let entries = build_entries(&projects, &processes);
+        let got: Vec<_> = (0..entries.len())
+            .map(|i| resolve_project(&entries, &projects, i))
+            .collect();
+        assert_eq!(
+            got,
+            vec![Some(1), Some(1), Some(2), Some(3), Some(3), Some(3)]
+        );
+    }
+
+    #[test]
+    fn test_resolve_project_single_project_agent_rows() {
+        let projects = vec![make_proj(7, "solo")];
+        let processes = vec![make_proc(1, 7), make_proc(2, 7)];
+        let entries = build_entries(&projects, &processes);
+        assert_eq!(resolve_project(&entries, &projects, 0), Some(7));
+        assert_eq!(resolve_project(&entries, &projects, 1), Some(7));
+    }
+
+    #[test]
+    fn test_from_target_uses_default_name() {
+        let p = Project::from_target(4, ProjectTarget::local("/x/y/repo/"));
+        assert_eq!(p.id, 4);
+        assert_eq!(p.name, "repo");
+        let r = make_remote(1, "svc");
+        assert_eq!(r.target.dir(), "/srv/svc");
+    }
 }

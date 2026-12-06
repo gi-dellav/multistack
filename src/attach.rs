@@ -204,7 +204,7 @@ pub struct TeeWriter {
 
 /// Shared stdout handle: `Stdout` itself is not `Clone`, so the tee holds
 /// it behind an `Arc<Mutex<..>>` shared with the `TeeWriter` clones.
-type StdoutHandle = Arc<Mutex<std::io::Stdout>>;
+type StdoutHandle = Arc<Mutex<Box<dyn Write + Send>>>;
 
 /// Bounded frame queue: worst case ~64 full-screen repaints buffered.
 /// `try_send` overflow drops the frame — the server never blocks on output.
@@ -212,21 +212,29 @@ pub const FRAME_QUEUE_LEN: usize = 64;
 
 impl TeeWriter {
     pub fn new(local: std::io::Stdout) -> Self {
+        Self::with_local(local)
+    }
+
+    /// Tee over an arbitrary local sink (tests use an in-memory writer).
+    fn with_local(local: impl Write + Send + 'static) -> Self {
         Self {
-            local: Arc::new(Mutex::new(local)),
+            local: Arc::new(Mutex::new(Box::new(local))),
             client_tx: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Install (or replace) the attached client's frame sink. Returns the
-    /// eviction flag for the previous client, if any, so the caller can
-    /// evict it (setting the flag makes the old pump send `Evicted`).
-    pub fn set_client(&self, tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> Option<Arc<AtomicBool>> {
-        let prev = self.client_tx.lock().ok()?.replace(TeeClient {
-            tx,
-            evict: Arc::new(AtomicBool::new(false)),
-        });
+    /// Install (or replace) the attached client's frame sink. `evict` must
+    /// be the flag the client's pump watches: it is what a later client
+    /// sets to evict this one, and what [`Self::clear_client`] matches on.
+    /// Returns the previous client's flag, if any, so the caller can evict
+    /// it (setting the flag makes the old pump send `Evicted`).
+    pub fn set_client(
+        &self,
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        evict: Arc<AtomicBool>,
+    ) -> Option<Arc<AtomicBool>> {
+        let prev = self.client_tx.lock().ok()?.replace(TeeClient { tx, evict });
         prev.map(|c| c.evict)
     }
 
@@ -260,11 +268,20 @@ struct TeeClient {
 
 impl Write for TeeWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        // Buffer for the client; report the local write count.
+        // Write locally first and mirror exactly the bytes that were
+        // accepted: `write_all` retries the unwritten tail of a short
+        // write, so buffering all of `buf` up front would send the client
+        // that tail twice (and bytes of a failed write that the caller
+        // will retry, also twice). A poisoned stdout lock drops local
+        // output but keeps the client mirror going.
+        let n = match self.local.lock() {
+            Ok(mut local) => local.write(buf)?,
+            Err(_) => buf.len(),
+        };
         if let Ok(mut pending) = self.pending.lock() {
-            pending.extend_from_slice(buf);
+            pending.extend_from_slice(&buf[..n]);
         }
-        self.local.lock().map(|mut g| g.write(buf)).unwrap_or(Ok(0))
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -345,7 +362,7 @@ pub async fn pump_server_conn(
     // evicted — setting their flag makes their pump send `Evicted` + exit.
     // Our own flag guards `clear_client` against clearing a newer client.
     let evict = Arc::new(AtomicBool::new(false));
-    if let Some(old_evict) = tee.set_client(frame_tx) {
+    if let Some(old_evict) = tee.set_client(frame_tx, evict.clone()) {
         old_evict.store(true, Ordering::SeqCst);
     }
     let my_evict = evict.clone();
@@ -377,12 +394,17 @@ pub async fn pump_server_conn(
                             }
                         }
                         None => {
-                            // Slot dropped without a queued Bye (e.g. TeeWriter
-                            // dropped): still tell the client to go away.
-                            if !evict.load(Ordering::SeqCst) {
-                                let _ = write_msg(&mut wr, &ServerMsg::Bye.encode()).await;
-                                let _ = wr.shutdown().await;
-                            }
+                            // Our sender left the slot: either a newer client
+                            // replaced it (eviction — the flag is set in the
+                            // same step) or the TeeWriter was dropped without
+                            // a queued Bye. Tell the client which one.
+                            let msg = if evict.load(Ordering::SeqCst) {
+                                ServerMsg::Evicted
+                            } else {
+                                ServerMsg::Bye
+                            };
+                            let _ = write_msg(&mut wr, &msg.encode()).await;
+                            let _ = wr.shutdown().await;
                             break;
                         }
                     }
@@ -463,14 +485,19 @@ pub async fn run_attach(target: &str) -> std::io::Result<()> {
 
     let mut stdout = std::io::stdout();
     enable_raw_mode()?;
-    execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide)?;
+    // Queried in raw mode (it reads the terminal's reply) and kept outside
+    // the session block: the restore below needs it on every exit path.
+    let supports_keyboard_enhancement = matches!(
+        crossterm::terminal::supports_keyboard_enhancement(),
+        Ok(true)
+    );
+    if let Err(e) = execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide) {
+        let _ = disable_raw_mode();
+        return Err(e);
+    }
 
     let result: std::io::Result<Option<String>> = async {
-        let mut terminal_out = stdout;
-        let supports_keyboard_enhancement = matches!(
-            crossterm::terminal::supports_keyboard_enhancement(),
-            Ok(true)
-        );
+        let mut terminal_out = std::io::stdout();
         if supports_keyboard_enhancement {
             use crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
             let _ = execute!(
@@ -554,26 +581,25 @@ pub async fn run_attach(target: &str) -> std::io::Result<()> {
 
         // Best-effort clean close so the server clears our slot promptly.
         let _ = wr.shutdown().await;
-
-        let _ = execute!(terminal_out, DisableBracketedPaste);
-        if supports_keyboard_enhancement {
-            use crossterm::event::PopKeyboardEnhancementFlags;
-            let _ = execute!(terminal_out, PopKeyboardEnhancementFlags);
-        }
-        let _ = execute!(terminal_out, cursor::Show, terminal::LeaveAlternateScreen);
-        let _ = disable_raw_mode();
         Ok(exit_note)
     }
     .await;
 
-    // Always leave the terminal usable, then report.
+    // Always leave the terminal usable — including when the session ended
+    // on an I/O error (`?` above), which previously skipped straight past
+    // the restore and left the shell in the alternate screen with a hidden
+    // cursor — then report.
+    let _ = execute!(stdout, DisableBracketedPaste);
+    if supports_keyboard_enhancement {
+        use crossterm::event::PopKeyboardEnhancementFlags;
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(stdout, cursor::Show, terminal::LeaveAlternateScreen);
+    let _ = disable_raw_mode();
     match result {
         Ok(Some(note)) => eprintln!("multistack --attach: {note}"),
         Ok(None) => {}
-        Err(e) => {
-            let _ = disable_raw_mode();
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     }
     Ok(())
 }
@@ -635,7 +661,7 @@ mod tests {
         rt.block_on(async {
             let tee = TeeWriter::new(std::io::stdout());
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(FRAME_QUEUE_LEN);
-            let old = tee.set_client(tx);
+            let old = tee.set_client(tx, Arc::new(AtomicBool::new(false)));
             assert!(old.is_none());
             let mut tee2 = tee.clone();
             use std::io::Write;
@@ -653,7 +679,9 @@ mod tests {
             // Replacing returns the old eviction flag (eviction path);
             // setting it is how a second client evicts the first.
             let (tx2, _rx2) = tokio::sync::mpsc::channel::<Vec<u8>>(FRAME_QUEUE_LEN);
-            let old_evict = tee.set_client(tx2).expect("previous client");
+            let old_evict = tee
+                .set_client(tx2, Arc::new(AtomicBool::new(false)))
+                .expect("previous client");
             assert!(!old_evict.load(Ordering::SeqCst));
             old_evict.store(true, Ordering::SeqCst);
             assert!(old_evict.load(Ordering::SeqCst));
@@ -668,7 +696,10 @@ mod tests {
             tee3.flush().unwrap();
             // New client still installed → replacing again yields its flag.
             let (tx3, _rx3) = tokio::sync::mpsc::channel::<Vec<u8>>(FRAME_QUEUE_LEN);
-            assert!(tee.set_client(tx3).is_some());
+            assert!(
+                tee.set_client(tx3, Arc::new(AtomicBool::new(false)))
+                    .is_some()
+            );
             tee.clear_client(&stale); // stale again: no-op
         });
     }
@@ -758,9 +789,357 @@ mod tests {
         // TeeWriter::send_bye queues a Bye-encoded payload; decode check.
         let tee = TeeWriter::new(std::io::stdout());
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(FRAME_QUEUE_LEN);
-        assert!(tee.set_client(tx).is_none());
+        assert!(
+            tee.set_client(tx, Arc::new(AtomicBool::new(false)))
+                .is_none()
+        );
         tee.send_bye();
         let payload = rx.try_recv().expect("bye queued");
         assert_eq!(ServerMsg::decode(&payload), Some(ServerMsg::Bye));
+    }
+
+    /// Local sink that accepts at most `max` bytes per `write`, recording
+    /// everything it accepted.
+    struct ShortWriter {
+        max: usize,
+        out: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.max);
+            self.out.lock().unwrap().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("boom"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn tee_writer_short_local_writes_are_mirrored_once() {
+        let local = Arc::new(Mutex::new(Vec::new()));
+        let mut tee = TeeWriter::with_local(ShortWriter {
+            max: 3,
+            out: local.clone(),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(FRAME_QUEUE_LEN);
+        tee.set_client(tx, Arc::new(AtomicBool::new(false)));
+        tee.write_all(b"hello world").unwrap();
+        tee.flush().unwrap();
+        assert_eq!(*local.lock().unwrap(), b"hello world");
+        let payload = rx.try_recv().unwrap();
+        assert_eq!(
+            ServerMsg::decode(&payload),
+            Some(ServerMsg::Frame(b"hello world".to_vec()))
+        );
+    }
+
+    #[test]
+    fn tee_writer_failed_local_write_is_not_mirrored() {
+        let mut tee = TeeWriter::with_local(FailingWriter);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(FRAME_QUEUE_LEN);
+        tee.set_client(tx, Arc::new(AtomicBool::new(false)));
+        assert!(tee.write(b"lost").is_err());
+        tee.flush().unwrap();
+        assert!(rx.try_recv().is_err(), "nothing pending → no frame");
+    }
+
+    #[test]
+    fn tee_writer_coalesces_until_flush_and_skips_empty_flush() {
+        let local = Arc::new(Mutex::new(Vec::new()));
+        let mut tee = TeeWriter::with_local(ShortWriter {
+            max: usize::MAX,
+            out: local,
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(FRAME_QUEUE_LEN);
+        tee.set_client(tx, Arc::new(AtomicBool::new(false)));
+        tee.flush().unwrap();
+        assert!(rx.try_recv().is_err());
+        tee.write_all(b"a").unwrap();
+        tee.write_all(b"b").unwrap();
+        tee.flush().unwrap();
+        tee.write_all(b"c").unwrap();
+        tee.flush().unwrap();
+        let frames: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|p| ServerMsg::decode(&p).unwrap())
+            .collect();
+        assert_eq!(
+            frames,
+            vec![
+                ServerMsg::Frame(b"ab".to_vec()),
+                ServerMsg::Frame(b"c".to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    fn tee_writer_drops_frames_when_client_queue_is_full() {
+        let mut tee = TeeWriter::with_local(ShortWriter {
+            max: usize::MAX,
+            out: Arc::new(Mutex::new(Vec::new())),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        tee.set_client(tx, Arc::new(AtomicBool::new(false)));
+        for i in 0..5u8 {
+            tee.write_all(&[b'0' + i]).unwrap();
+            // Never blocks even though nobody drains the queue.
+            tee.flush().unwrap();
+        }
+        let mut got = 0;
+        while rx.try_recv().is_ok() {
+            got += 1;
+        }
+        assert_eq!(got, 2);
+    }
+
+    #[test]
+    fn tee_writer_clear_client_matches_its_own_flag_only() {
+        let tee = TeeWriter::with_local(std::io::sink());
+        let mine = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        assert!(tee.set_client(tx, mine.clone()).is_none());
+        // A stale flag leaves the slot alone...
+        tee.clear_client(&Arc::new(AtomicBool::new(false)));
+        let (tx2, _rx2) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let other = Arc::new(AtomicBool::new(false));
+        let prev = tee
+            .set_client(tx2, other.clone())
+            .expect("slot still occupied");
+        // ...and the flag handed back is the one the client registered.
+        assert!(Arc::ptr_eq(&prev, &mine));
+        // The owner's flag clears it.
+        tee.clear_client(&other);
+        let (tx3, _rx3) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        assert!(
+            tee.set_client(tx3, Arc::new(AtomicBool::new(false)))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pump_disconnect_frees_the_slot() {
+        rt().block_on(async {
+            let tee = TeeWriter::with_local(std::io::sink());
+            let (remote_tx, mut remote_rx) = tokio::sync::mpsc::channel::<Event>(4);
+            let (s1, c1) = tokio::net::UnixStream::pair().unwrap();
+            let pump = tokio::spawn(pump_server_conn(
+                AttachConn { stream: s1 },
+                tee.clone(),
+                remote_tx,
+            ));
+            let (_c1r, mut c1w) = c1.into_split();
+            write_msg(&mut c1w, &ClientMsg::Hello { cols: 1, rows: 1 }.encode())
+                .await
+                .unwrap();
+            remote_rx.recv().await.unwrap();
+            drop(c1w);
+            drop(_c1r);
+            tokio::time::timeout(std::time::Duration::from_secs(5), pump)
+                .await
+                .unwrap()
+                .unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+            assert!(
+                tee.set_client(tx, Arc::new(AtomicBool::new(false)))
+                    .is_none(),
+                "a disconnected client must not keep the slot"
+            );
+        });
+    }
+
+    #[test]
+    fn pump_forwards_hello_input_and_frames() {
+        rt().block_on(async {
+            let tee = TeeWriter::with_local(std::io::sink());
+            let (remote_tx, mut remote_rx) = tokio::sync::mpsc::channel::<Event>(16);
+            let (server_side, client_side) = tokio::net::UnixStream::pair().unwrap();
+            let pump = tokio::spawn(pump_server_conn(
+                AttachConn {
+                    stream: server_side,
+                },
+                tee.clone(),
+                remote_tx,
+            ));
+            let (mut crd, mut cwr) = client_side.into_split();
+
+            write_msg(&mut cwr, &ClientMsg::Hello { cols: 90, rows: 30 }.encode())
+                .await
+                .unwrap();
+            assert_eq!(remote_rx.recv().await, Some(Event::Resize(90, 30)));
+
+            // Garbage is skipped, the connection survives.
+            write_msg(&mut cwr, &[0xff, 1, 2]).await.unwrap();
+            let k = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
+            write_msg(&mut cwr, &ClientMsg::Key(k).encode())
+                .await
+                .unwrap();
+            assert_eq!(remote_rx.recv().await, Some(Event::Key(k)));
+            write_msg(&mut cwr, &ClientMsg::Paste("p".into()).encode())
+                .await
+                .unwrap();
+            assert_eq!(remote_rx.recv().await, Some(Event::Paste("p".into())));
+
+            // Server output reaches the client as a Frame.
+            let mut w = tee.clone();
+            w.write_all(b"frame").unwrap();
+            w.flush().unwrap();
+            let raw = read_msg(&mut crd).await.unwrap().unwrap();
+            assert_eq!(
+                ServerMsg::decode(&raw),
+                Some(ServerMsg::Frame(b"frame".to_vec()))
+            );
+
+            // Shutdown path: Bye is delivered and the stream closes.
+            tee.send_bye();
+            let raw = read_msg(&mut crd).await.unwrap().unwrap();
+            assert_eq!(ServerMsg::decode(&raw), Some(ServerMsg::Bye));
+            drop(cwr);
+            tokio::time::timeout(std::time::Duration::from_secs(5), pump)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn pump_probe_connection_never_takes_the_slot() {
+        rt().block_on(async {
+            let tee = TeeWriter::with_local(std::io::sink());
+            let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+            assert!(
+                tee.set_client(frame_tx, Arc::new(AtomicBool::new(false)))
+                    .is_none()
+            );
+            let (remote_tx, _remote_rx) = tokio::sync::mpsc::channel::<Event>(4);
+            let (server_side, client_side) = tokio::net::UnixStream::pair().unwrap();
+            // Connect-and-close, exactly like `find_instances`.
+            drop(client_side);
+            pump_server_conn(
+                AttachConn {
+                    stream: server_side,
+                },
+                tee.clone(),
+                remote_tx,
+            )
+            .await;
+            // The original client still owns the slot.
+            let mut w = tee.clone();
+            w.write_all(b"still mine").unwrap();
+            w.flush().unwrap();
+            assert_eq!(
+                ServerMsg::decode(&frame_rx.try_recv().unwrap()),
+                Some(ServerMsg::Frame(b"still mine".to_vec()))
+            );
+        });
+    }
+
+    #[test]
+    fn pump_second_client_evicts_first() {
+        rt().block_on(async {
+            let tee = TeeWriter::with_local(std::io::sink());
+            let (remote_tx, mut remote_rx) = tokio::sync::mpsc::channel::<Event>(16);
+
+            let (s1, c1) = tokio::net::UnixStream::pair().unwrap();
+            tokio::spawn(pump_server_conn(
+                AttachConn { stream: s1 },
+                tee.clone(),
+                remote_tx.clone(),
+            ));
+            let (mut c1r, mut c1w) = c1.into_split();
+            write_msg(&mut c1w, &ClientMsg::Hello { cols: 1, rows: 1 }.encode())
+                .await
+                .unwrap();
+            remote_rx.recv().await.unwrap();
+
+            let (s2, c2) = tokio::net::UnixStream::pair().unwrap();
+            tokio::spawn(pump_server_conn(
+                AttachConn { stream: s2 },
+                tee.clone(),
+                remote_tx,
+            ));
+            let (mut c2r, mut c2w) = c2.into_split();
+            write_msg(&mut c2w, &ClientMsg::Hello { cols: 2, rows: 2 }.encode())
+                .await
+                .unwrap();
+            assert_eq!(remote_rx.recv().await, Some(Event::Resize(2, 2)));
+
+            let raw = tokio::time::timeout(std::time::Duration::from_secs(5), read_msg(&mut c1r))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(ServerMsg::decode(&raw), Some(ServerMsg::Evicted));
+
+            // Frames now go to the new client only.
+            let mut w = tee.clone();
+            w.write_all(b"new").unwrap();
+            w.flush().unwrap();
+            let raw = read_msg(&mut c2r).await.unwrap().unwrap();
+            assert_eq!(
+                ServerMsg::decode(&raw),
+                Some(ServerMsg::Frame(b"new".to_vec()))
+            );
+        });
+    }
+
+    #[test]
+    fn client_msg_to_event_mapping() {
+        let k = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(client_msg_to_event(ClientMsg::Key(k)), Event::Key(k));
+        assert_eq!(
+            client_msg_to_event(ClientMsg::Resize { cols: 3, rows: 4 }),
+            Event::Resize(3, 4)
+        );
+        assert_eq!(
+            client_msg_to_event(ClientMsg::Hello { cols: 5, rows: 6 }),
+            Event::Resize(5, 6)
+        );
+        assert_eq!(
+            client_msg_to_event(ClientMsg::Paste("x".into())),
+            Event::Paste("x".into())
+        );
+    }
+
+    #[test]
+    fn pid_from_sock_name_edge_cases() {
+        assert_eq!(pid_from_sock_name(std::ffi::OsStr::new(".sock")), None);
+        assert_eq!(pid_from_sock_name(std::ffi::OsStr::new("-1.sock")), None);
+        assert_eq!(
+            pid_from_sock_name(std::ffi::OsStr::new("99999999999.sock")),
+            None
+        );
+        assert_eq!(
+            pid_from_sock_name(std::ffi::OsStr::new("12.sock.bak")),
+            None
+        );
+    }
+
+    #[test]
+    fn own_sock_path_is_pid_named_in_sock_dir() {
+        let p = own_sock_path();
+        assert_eq!(p.parent().unwrap(), attach_sock_dir());
+        assert_eq!(
+            pid_from_sock_name(p.file_name().unwrap()),
+            Some(std::process::id())
+        );
     }
 }

@@ -166,9 +166,12 @@ fn parse_authority(authority: &str) -> Result<SshTarget, String> {
             if user.is_empty() {
                 return Err("empty user name".to_string());
             }
-            if user
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || c == '@' || c == '/')
+            // A leading `-` would be parsed by ssh as an option (`-l -oFoo`
+            // is harmless, but keep user and host symmetric and obvious).
+            if user.starts_with('-')
+                || user
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == '@' || c == '/')
             {
                 return Err(format!("invalid user name {user:?}"));
             }
@@ -189,14 +192,14 @@ fn parse_authority(authority: &str) -> Result<SshTarget, String> {
             let port = tail
                 .strip_prefix(':')
                 .ok_or_else(|| format!("invalid host {hostport:?}"))?;
-            Some(parse_port(port)?)
+            parse_optional_port(port)?
         };
         (host.to_string(), port)
     } else if let Some((host, port)) = hostport.rsplit_once(':') {
         if host.contains(':') {
             return Err("IPv6 addresses must be enclosed in brackets".to_string());
         }
-        (host.to_string(), Some(parse_port(port)?))
+        (host.to_string(), parse_optional_port(port)?)
     } else {
         (hostport.to_string(), None)
     };
@@ -204,13 +207,28 @@ fn parse_authority(authority: &str) -> Result<SshTarget, String> {
     if host.is_empty() {
         return Err("empty host".to_string());
     }
-    if host.chars().any(|c| {
-        c.is_control() || c.is_whitespace() || c == '/' || c == '@' || c == '[' || c == ']'
-    }) {
+    // The host is passed to ssh as a positional argument: a leading `-`
+    // would be interpreted as an option (`-oProxyCommand=...`), i.e. a
+    // command-injection vector through a crafted project entry.
+    if host.starts_with('-')
+        || host.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || c == '/' || c == '@' || c == '[' || c == ']'
+        })
+    {
         return Err(format!("invalid host {host:?}"));
     }
 
     Ok(SshTarget { user, host, port })
+}
+
+/// scp-style `host:/path` leaves the port empty: that means "default port",
+/// exactly like `host/path`.
+fn parse_optional_port(port: &str) -> Result<Option<u16>, String> {
+    if port.is_empty() {
+        Ok(None)
+    } else {
+        parse_port(port).map(Some)
+    }
 }
 
 fn parse_port(port: &str) -> Result<u16, String> {
@@ -366,8 +384,16 @@ fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
                 loop {
                     match chars.next() {
                         Some('"') => break,
+                        // POSIX: inside double quotes a backslash only
+                        // escapes `$`, `` ` ``, `"`, `\` and newline; before
+                        // any other character it is kept literally.
                         Some('\\') => match chars.next() {
-                            Some(ch) => current.push(ch),
+                            Some(ch @ ('$' | '`' | '"' | '\\')) => current.push(ch),
+                            Some('\n') => {}
+                            Some(ch) => {
+                                current.push('\\');
+                                current.push(ch);
+                            }
                             None => return Err("unterminated escape in --ssh-suffix".to_string()),
                         },
                         Some(ch) => current.push(ch),
@@ -466,7 +492,6 @@ mod tests {
         assert!(parse_target("host:0/srv").is_err());
         assert!(parse_target("host:70000/srv").is_err());
         assert!(parse_target("@host/srv").is_err());
-        assert!(parse_target("host:/srv").is_err());
         assert!(parse_target("ho st/srv").is_err());
     }
 
@@ -570,5 +595,238 @@ mod tests {
             parse_ssh_suffix(&["-o A=1".into(), "-v -o B=2".into()]).unwrap(),
             vec!["-o", "A=1", "-v", "-o", "B=2"]
         );
+    }
+
+    #[test]
+    fn test_parse_scp_style_empty_port_is_default() {
+        // README / help examples use `user@host:/path`.
+        let t = parse_target("deploy@buildbox:/srv/app").unwrap();
+        assert_eq!(t, parse_target("deploy@buildbox/srv/app").unwrap());
+        assert_eq!(t.ssh_target().unwrap().port, None);
+        let t = parse_target("ssh://buildbox:/srv").unwrap();
+        assert_eq!(t.ssh_target().unwrap().port, None);
+        let t = parse_target("[::1]:/srv").unwrap();
+        assert_eq!(t.ssh_target().unwrap().host, "::1");
+        assert_eq!(t.ssh_target().unwrap().port, None);
+    }
+
+    #[test]
+    fn test_parse_rejects_option_like_host_and_user() {
+        assert!(parse_target("-oProxyCommand=evil/srv").is_err());
+        assert!(parse_target("u@-oProxyCommand=evil/srv").is_err());
+        assert!(parse_target("-l@host/srv").is_err());
+        assert!(parse_target("[-oFoo]/srv").is_err());
+        // A dash inside a name is fine.
+        assert!(parse_target("my-user@build-box/srv").is_ok());
+    }
+
+    #[test]
+    fn test_parse_rejects_bad_ipv6_forms() {
+        assert!(parse_target("[::1/srv").is_err());
+        assert!(parse_target("[::1]x/srv").is_err());
+        assert!(parse_target("[]/srv").is_err());
+        assert!(parse_target("[::1]:abc/srv").is_err());
+    }
+
+    #[test]
+    fn test_parse_rejects_control_chars_in_path() {
+        assert!(parse_target("host/srv/a\tb").is_err());
+        assert!(parse_target("host/srv/a\u{7}b").is_err());
+    }
+
+    #[test]
+    fn test_parse_trims_input_and_normalizes_root() {
+        assert_eq!(parse_target("  host/  ").unwrap().dir(), "/");
+        assert_eq!(parse_target("host/").unwrap().dir(), "/");
+        assert_eq!(parse_target("ssh://host/").unwrap().dir(), "/");
+        assert_eq!(parse_target("host//srv//").unwrap().dir(), "//srv");
+    }
+
+    #[test]
+    fn test_parse_ssh_uri_requires_path_and_host() {
+        assert!(parse_target("ssh://host").is_err());
+        assert!(parse_target("ssh:///srv").is_err());
+    }
+
+    #[test]
+    fn test_parse_port_bounds() {
+        let t = parse_target("h:65535/x").unwrap();
+        assert_eq!(t.ssh_target().unwrap().port, Some(65535));
+        assert!(parse_target("h:65536/x").is_err());
+        assert!(parse_target("h:-1/x").is_err());
+    }
+
+    #[test]
+    fn test_identity_key_distinguishes_fields() {
+        let base = parse_target("u@h:22/srv").unwrap();
+        for other in ["v@h:22/srv", "u@h:23/srv", "u@h:22/srv2", "U@h:22/srv"] {
+            assert_ne!(
+                base.identity_key(),
+                parse_target(other).unwrap().identity_key(),
+                "{other}"
+            );
+        }
+        assert_ne!(
+            base.identity_key(),
+            ProjectTarget::local("/srv").identity_key()
+        );
+        // Hosts are case-insensitive; trailing slashes are ignored.
+        assert_eq!(
+            base.identity_key(),
+            parse_target("u@H:22/srv/").unwrap().identity_key()
+        );
+    }
+
+    #[test]
+    fn test_local_identity_ignores_trailing_slash() {
+        assert_eq!(
+            ProjectTarget::local("/a/b/").identity_key(),
+            ProjectTarget::local("/a/b").identity_key()
+        );
+        assert_eq!(
+            ProjectTarget::local("///").identity_key(),
+            ProjectTarget::local("/").identity_key()
+        );
+    }
+
+    #[test]
+    fn test_default_name() {
+        assert_eq!(ProjectTarget::local("/a/proj").default_name(), "proj");
+        assert_eq!(ProjectTarget::local("/a/proj/").default_name(), "proj");
+        assert_eq!(ProjectTarget::local("/").default_name(), "root");
+        assert_eq!(
+            parse_target("buildbox/").unwrap().default_name(),
+            "buildbox"
+        );
+        assert_eq!(
+            parse_target("buildbox/srv/app").unwrap().default_name(),
+            "app"
+        );
+    }
+
+    #[test]
+    fn test_accessors() {
+        let local = ProjectTarget::local("/x");
+        assert!(!local.is_remote());
+        assert!(local.ssh_target().is_none());
+        assert_eq!(local.execution_host(), ExecutionHost::Local);
+        let remote = parse_target("h/x").unwrap();
+        assert!(remote.is_remote());
+        assert_eq!(
+            remote.execution_host(),
+            ExecutionHost::Ssh(remote.ssh_target().unwrap().clone())
+        );
+    }
+
+    #[test]
+    fn test_display_location_variants() {
+        assert_eq!(
+            parse_target("h/srv").unwrap().display_location(),
+            "ssh://h/srv"
+        );
+        assert_eq!(
+            parse_target("u@h/srv").unwrap().display_location(),
+            "ssh://u@h/srv"
+        );
+        assert_eq!(
+            parse_target("h:2/srv").unwrap().display_location(),
+            "ssh://h:2/srv"
+        );
+        // The display form parses back to the same target.
+        let t = parse_target("u@[fe80::1]:2222/srv/a").unwrap();
+        assert_eq!(parse_target(&t.display_location()).unwrap(), t);
+    }
+
+    #[test]
+    fn test_shell_quote_edge_cases() {
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("'"), r#"''\'''"#);
+        assert_eq!(shell_quote("a\nb"), "'a\nb'");
+    }
+
+    #[test]
+    fn test_remote_shell_command() {
+        assert_eq!(
+            remote_shell_command("/srv/it's"),
+            r#"cd -- '/srv/it'\''s' && exec "${SHELL:-sh}""#
+        );
+    }
+
+    #[test]
+    fn test_remote_command_without_args() {
+        assert_eq!(
+            remote_command("/srv", "lazygit", &[]),
+            "cd -- '/srv' && exec 'lazygit'"
+        );
+    }
+
+    #[test]
+    fn test_ssh_argv_minimal() {
+        let target = SshTarget {
+            user: None,
+            host: "h".into(),
+            port: None,
+        };
+        let args = ssh_argv(&target, "cmd", &[], &[]);
+        assert_eq!(args[0], "-tt");
+        assert!(!args.contains(&"-p".to_string()));
+        assert!(!args.contains(&"-l".to_string()));
+        assert!(!args.contains(&"-R".to_string()));
+        assert_eq!(&args[args.len() - 2..], ["h", "cmd"]);
+    }
+
+    #[test]
+    fn test_ssh_probe_argv_order() {
+        let target = SshTarget {
+            user: Some("u".into()),
+            host: "h".into(),
+            port: Some(2),
+        };
+        let args = ssh_probe_argv(&target, "true", &["-v".into()]);
+        let pos = |needle: &str| args.iter().position(|a| a == needle).unwrap();
+        assert!(pos("-p") < pos("-l"));
+        assert!(pos("-l") < pos("-v"));
+        assert!(pos("-v") < pos("h"));
+        assert_eq!(args.last().unwrap(), "true");
+        assert!(args.contains(&"ConnectTimeout=10".to_string()));
+    }
+
+    #[test]
+    fn test_sibling_dir_more() {
+        assert_eq!(sibling_dir("/a/b/c", "x"), "/a/b/x");
+        assert_eq!(sibling_dir("/a/b/c///", "x"), "/a/b/x");
+        assert_eq!(sibling_dir("", "x"), "./x");
+        assert_eq!(sibling_dir("rel/dir", "x"), "rel/x");
+    }
+
+    #[test]
+    fn test_split_shell_words_escapes() {
+        assert_eq!(split_shell_words(r"a\ b").unwrap(), vec!["a b"]);
+        assert_eq!(split_shell_words(r#""a\"b""#).unwrap(), vec![r#"a"b"#]);
+        // POSIX: a backslash before an ordinary char in double quotes is literal.
+        assert_eq!(
+            split_shell_words(r#""-i C:\keys\id""#).unwrap(),
+            vec![r"-i C:\keys\id"]
+        );
+        assert_eq!(split_shell_words(r#""a\\b""#).unwrap(), vec![r"a\b"]);
+        assert_eq!(split_shell_words(r#""\$HOME""#).unwrap(), vec!["$HOME"]);
+        // Single quotes take everything literally.
+        assert_eq!(split_shell_words(r"'a\b'").unwrap(), vec![r"a\b"]);
+        // Adjacent quoted parts join into one word.
+        assert_eq!(
+            split_shell_words(r#"a'b c'"d e""#).unwrap(),
+            vec!["ab cd e"]
+        );
+        // Runs of whitespace (incl. tabs/newlines) separate words.
+        assert_eq!(split_shell_words(" a \t\n b ").unwrap(), vec!["a", "b"]);
+        assert!(split_shell_words("\"oops").is_err());
+        assert!(split_shell_words("trailing\\").is_err());
+        assert!(split_shell_words("\"x\\").is_err());
+    }
+
+    #[test]
+    fn test_parse_ssh_suffix_error_propagates() {
+        assert!(parse_ssh_suffix(&["-o 'A".into()]).is_err());
+        assert!(parse_ssh_suffix(&[]).unwrap().is_empty());
     }
 }

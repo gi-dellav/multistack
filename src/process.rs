@@ -50,6 +50,36 @@ pub struct Process {
     pub log_buffer: Arc<Mutex<Vec<u8>>>,
 }
 
+/// Smallest grid height vt100 can handle: on a 1-row grid it panics
+/// (integer underflow in `grid.rs`) as soon as output has to scroll — e.g.
+/// any line that wraps. In the PTY reader thread that panic would also
+/// skip the `alive = false` store, leaving a dead agent marked alive.
+pub const MIN_SCREEN_ROWS: u16 = 2;
+
+/// Clamp a requested terminal size to one that is safe for both
+/// portable-pty (rejects 0) and vt100 (see [`MIN_SCREEN_ROWS`]). A zero
+/// dimension means "unknown" and falls back to the classic 80x24.
+pub fn screen_size(rows: u16, cols: u16) -> (u16, u16) {
+    let rows = if rows == 0 {
+        24
+    } else {
+        rows.max(MIN_SCREEN_ROWS)
+    };
+    let cols = if cols == 0 { 80 } else { cols };
+    (rows, cols)
+}
+
+/// Replace `parser` with one of the new size, replaying the visible screen
+/// into it (scrollback is kept as a capacity, not as content).
+pub fn resize_parser(parser: &Mutex<vt100::Parser>, rows: u16, cols: u16) {
+    let (rows, cols) = screen_size(rows, cols);
+    let mut parser = parser.lock();
+    let old_screen = parser.screen().clone();
+    let mut new_parser = vt100::Parser::new(rows, cols, old_screen.scrollback());
+    new_parser.process(&old_screen.contents_formatted());
+    *parser = new_parser;
+}
+
 /// Max raw bytes kept per process for failure diagnosis (~64 KiB).
 pub const LOG_BUFFER_CAP: usize = 64 * 1024;
 /// How many tail lines the TUI error pane shows.
@@ -102,8 +132,7 @@ pub fn log_tail_lines(log: &[u8], rows: u16, cols: u16, n: usize) -> Vec<String>
     if log.is_empty() || n == 0 {
         return Vec::new();
     }
-    let rows = rows.max(1);
-    let cols = cols.max(1);
+    let (rows, cols) = screen_size(rows, cols);
     let mut parser = vt100::Parser::new(rows, cols, 0);
     parser.process(log);
     let contents = parser.screen().contents();
@@ -166,6 +195,23 @@ fn poll_exit(proc: &mut Process) -> Option<portable_pty::ExitStatus> {
         Ok(None) | Err(_) => None,
     }
 }
+/// [`poll_exit`], retried for up to `grace` while the child is not yet
+/// reapable. Only for a child whose PTY already reported EOF.
+fn poll_exit_bounded(proc: &mut Process, grace: std::time::Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        if poll_exit(proc).is_some()
+            || proc.child.is_none()
+            || proc.exit_code.lock().is_some()
+            || proc.exit_signal.lock().is_some()
+            || Instant::now() >= deadline
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         if let Some(ref flag) = self.shutdown_flag {
@@ -234,18 +280,20 @@ pub fn check_tty_alive(mode: &Mode, processes: &mut Vec<Process>) -> Option<usiz
                 return None;
             }
             // Reap the exit status now so the dead agent keeps its
-            // failure reason for the TUI error view.
-            poll_exit(&mut processes[idx]);
-            let dir = processes[idx].project_dir.clone();
-            let host = processes[idx].host.clone();
-            let was_failed = failed(&processes[idx]);
-            run_speck_apply_if_present(&host, &dir);
-            // Keep failed agents in the list so the user can see the
-            // exit code + log tail (`d` dismisses explicitly). Clean
-            // exits are still pruned immediately.
-            if was_failed {
-                return Some(0);
+            // failure reason for the TUI error view. The PTY hits EOF a
+            // moment before the child is reapable, so give it a short
+            // bounded grace period instead of misreading a failure as a
+            // clean exit.
+            poll_exit_bounded(&mut processes[idx], std::time::Duration::from_millis(200));
+            // A failed agent stays in the list *and* stays viewable: the
+            // TTY keeps showing its final screen (the list's "Enter: full
+            // log" hint) until the user presses Esc. Its `speck apply` and
+            // notification run exactly once, from `sync_statuses`.
+            if failed(&processes[idx]) {
+                return None;
             }
+            // Clean exit: flush pending specs, then prune immediately.
+            run_speck_apply_for_process(&processes[idx]);
             processes.retain(|p| p.id != pid);
             Some(0)
         }
@@ -274,8 +322,7 @@ pub fn spawn_pty(
     cwd: &str,
 ) -> std::io::Result<Process> {
     // portable-pty rejects 0x0 sizes; clamp to vt100-compatible minimums.
-    let rows = rows.max(1);
-    let cols = cols.max(1);
+    let (rows, cols) = screen_size(rows, cols);
     let pair = pty_system
         .openpty(PtySize {
             rows,
@@ -500,13 +547,7 @@ pub fn spawn_process(
 
 pub fn resize_parsers(processes: &mut [Process], rows: u16, cols: u16) {
     for proc in processes.iter_mut() {
-        let mut parser = proc.parser.lock();
-        let old_screen = parser.screen().clone();
-        let rows = if rows == 0 { 24 } else { rows };
-        let cols = if cols == 0 { 80 } else { cols };
-        let mut new_parser = vt100::Parser::new(rows, cols, old_screen.scrollback());
-        new_parser.process(&old_screen.contents_formatted());
-        *parser = new_parser;
+        resize_parser(&proc.parser, rows, cols);
         // Invalidate cached previous screen after resize to force full redraw
         *proc.prev_screen.lock() = None;
     }
@@ -520,10 +561,20 @@ pub fn run_speck_apply_if_present(host: &ExecutionHost, dir: &str) {
         ExecutionHost::Local => {
             let speck_toml = std::path::Path::new(dir).join("Speck.toml");
             if speck_toml.exists() {
-                let _ = std::process::Command::new("speck")
-                    .arg("apply")
-                    .current_dir(dir)
-                    .status();
+                // Off the caller's thread (the UI loop or a status
+                // listener: `speck` can take seconds) and with its stdio
+                // detached: the TUI owns the terminal in raw/alternate
+                // screen mode, so any output would corrupt the display.
+                let dir = dir.to_string();
+                std::thread::spawn(move || {
+                    let _ = std::process::Command::new("speck")
+                        .arg("apply")
+                        .current_dir(&dir)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                });
             }
         }
         ExecutionHost::Ssh(target) => {
@@ -535,9 +586,33 @@ pub fn run_speck_apply_if_present(host: &ExecutionHost, dir: &str) {
                     remote::shell_quote(&dir)
                 );
                 let args = remote::ssh_probe_argv(&target, &command, remote::ssh_suffix());
-                let _ = std::process::Command::new("ssh").args(args).status();
+                let _ = std::process::Command::new("ssh")
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
             });
         }
+    }
+}
+
+/// Directories `speck apply` should run in for an agent: the project dir,
+/// plus its worktree when that is a different directory.
+pub fn speck_dirs(proc: &Process) -> Vec<String> {
+    let mut dirs = vec![proc.project_dir.clone()];
+    if let Some(wt) = proc.worktree_dir.as_deref()
+        && wt != proc.project_dir
+    {
+        dirs.push(wt.to_string());
+    }
+    dirs
+}
+
+/// Run `speck apply` for every directory an agent may have touched.
+pub fn run_speck_apply_for_process(proc: &Process) {
+    for dir in speck_dirs(proc) {
+        run_speck_apply_if_present(&proc.host, &dir);
     }
 }
 
@@ -586,25 +661,19 @@ pub fn sync_statuses(processes: &mut [Process]) {
         if !newly_dead {
             continue;
         }
-        run_speck_apply_if_present(&p.host, &p.project_dir);
-        if p.worktree_dir
-            .as_deref()
-            .is_some_and(|d| d != p.project_dir)
-        {
-            run_speck_apply_if_present(&p.host, &p.effective_dir());
-        }
+        run_speck_apply_for_process(p);
         #[cfg(not(test))]
         {
             if failed(p) {
                 let reason = exit_reason(p).unwrap_or_else(|| "failed".to_string());
                 let _ = Notification::new()
                     .summary("Agent failed")
-                    .body(&format!("{} {reason}", &p.name))
+                    .body(&format!("{} {reason}", p.name))
                     .show();
             } else {
                 let _ = Notification::new()
                     .summary("Agent died")
-                    .body(&format!("{} has terminated unexpectedly", &p.name))
+                    .body(&format!("{} has terminated unexpectedly", p.name))
                     .show();
             }
         }
@@ -920,8 +989,9 @@ mod tests {
         let mut processes = vec![p];
         let mode = crate::Mode::Tty { process_id: pid };
         let result = check_tty_alive(&mode, &mut processes);
-        assert_eq!(result, Some(0));
-        // Failed agent stays in the list so its logs can be inspected.
+        // Failed agent stays in the list *and* in its TTY so its final
+        // screen can be inspected ("Enter: full log"); Esc leaves.
+        assert_eq!(result, None);
         assert_eq!(processes.len(), 1);
         assert!(failed(&processes[0]));
     }
@@ -981,5 +1051,426 @@ mod tests {
         let processes = vec![p];
         mark_tty_seen(&crate::Mode::Normal { selected: 0 }, &processes);
         assert!(processes[0].has_unread.load(Ordering::SeqCst));
+    }
+
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn spawn_sh(script: &str) -> Process {
+        spawn_pty(
+            &NativePtySystem::default(),
+            "sh",
+            &["-c".to_string(), script.to_string()],
+            None,
+            24,
+            80,
+            "/",
+        )
+        .expect("spawn sh")
+    }
+
+    #[test]
+    fn test_effective_dir_prefers_worktree() {
+        let mut p = make_test_process(true, status::STATUS_NOT_YET, 0, false);
+        p.project_dir = "/proj".into();
+        assert_eq!(p.effective_dir(), "/proj");
+        p.worktree_dir = Some("/wt".into());
+        assert_eq!(p.effective_dir(), "/wt");
+    }
+
+    #[test]
+    fn test_speck_dirs() {
+        let mut p = make_test_process(true, status::STATUS_NOT_YET, 0, false);
+        p.project_dir = "/proj".into();
+        assert_eq!(speck_dirs(&p), vec!["/proj"]);
+        p.worktree_dir = Some("/proj".into());
+        assert_eq!(speck_dirs(&p), vec!["/proj"]);
+        p.worktree_dir = Some("/wt".into());
+        assert_eq!(speck_dirs(&p), vec!["/proj", "/wt"]);
+    }
+
+    #[test]
+    fn test_run_speck_apply_without_speck_toml_is_noop() {
+        // Must return immediately and never block the caller.
+        let start = std::time::Instant::now();
+        run_speck_apply_if_present(&ExecutionHost::Local, "/definitely/missing/dir");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_push_log_small_appends_and_exact_cap() {
+        let log = parking_lot::Mutex::new(Vec::new());
+        push_log(&log, b"ab");
+        push_log(&log, b"cd");
+        assert_eq!(*log.lock(), b"abcd");
+        push_log(&log, &vec![b'y'; LOG_BUFFER_CAP]);
+        assert_eq!(log.lock().len(), LOG_BUFFER_CAP);
+        assert!(log.lock().iter().all(|b| *b == b'y'));
+        // Overflow drops the oldest bytes first.
+        let log = parking_lot::Mutex::new(vec![b'a'; LOG_BUFFER_CAP - 1]);
+        push_log(&log, b"XYZ");
+        let l = log.lock();
+        assert_eq!(l.len(), LOG_BUFFER_CAP);
+        assert!(l.ends_with(b"aXYZ"));
+    }
+
+    #[test]
+    fn test_log_tail_lines_skips_blank_and_handles_tiny_geometry() {
+        let tail = log_tail_lines(b"a\r\n\r\n   \r\nb\r\n", 24, 80, 10);
+        assert_eq!(tail, vec!["a", "b"]);
+        // 0x0 geometry is clamped instead of panicking.
+        let tail = log_tail_lines(b"xyz", 0, 0, 3);
+        assert!(!tail.is_empty());
+        // Fewer lines than requested.
+        assert_eq!(log_tail_lines(b"only\r\n", 24, 80, 6), vec!["only"]);
+    }
+
+    #[test]
+    fn test_log_tail_lines_ellipsises_long_lines() {
+        let raw = "x".repeat(25);
+        // One logical (wrapped) line wider than the pane: ellipsised.
+        let tail = log_tail_lines(raw.as_bytes(), 5, 10, 6);
+        assert_eq!(tail, vec![format!("{}…", "x".repeat(9))]);
+        assert!(tail.iter().all(|l| l.chars().count() <= 10));
+        // Exactly the width: untouched.
+        let tail = log_tail_lines("y".repeat(10).as_bytes(), 5, 10, 6);
+        assert_eq!(tail, vec!["y".repeat(10)]);
+    }
+
+    #[test]
+    fn test_exit_reason_signal_wins_over_code() {
+        let p = make_test_process(false, status::STATUS_DEAD, 0, false);
+        *p.exit_code.lock() = Some(1);
+        *p.exit_signal.lock() = Some("SIGTERM".into());
+        assert_eq!(exit_reason(&p).as_deref(), Some("killed by SIGTERM"));
+    }
+
+    #[test]
+    fn test_check_tty_alive_clean_exit_with_worktree_is_pruned() {
+        let mut p = make_test_process(false, status::STATUS_FINISHED, 0, false);
+        *p.exit_code.lock() = Some(0);
+        p.worktree_dir = Some("/nonexistent/wt".into());
+        let pid = p.id;
+        let mut processes = vec![p];
+        let mode = crate::Mode::Tty { process_id: pid };
+        assert_eq!(check_tty_alive(&mode, &mut processes), Some(0));
+        assert!(processes.is_empty());
+    }
+
+    #[test]
+    fn test_check_tty_alive_failed_agent_stays_viewable_every_tick() {
+        let p = make_test_process(false, status::STATUS_DEAD, 0, false);
+        *p.exit_signal.lock() = Some("SIGKILL".into());
+        let pid = p.id;
+        let mut processes = vec![p];
+        let mode = crate::Mode::Tty { process_id: pid };
+        for _ in 0..3 {
+            assert_eq!(check_tty_alive(&mode, &mut processes), None);
+        }
+        assert_eq!(processes.len(), 1);
+    }
+
+    #[test]
+    fn test_check_tty_alive_only_affects_viewed_process() {
+        let mut dead = make_test_process(false, status::STATUS_WORKING, 0, false);
+        dead.id = 2;
+        let alive = make_test_process(true, status::STATUS_WORKING, 0, false);
+        let mut processes = vec![alive, dead];
+        let mode = crate::Mode::Tty { process_id: 1 };
+        assert_eq!(check_tty_alive(&mode, &mut processes), None);
+        assert_eq!(processes.len(), 2);
+    }
+
+    #[test]
+    fn test_sync_statuses_mixed_batch() {
+        let mut a = make_test_process(false, status::STATUS_WORKING, 0, true);
+        a.id = 1;
+        let mut b = make_test_process(true, status::STATUS_WORKING, 0, true);
+        b.id = 2;
+        let mut c = make_test_process(false, status::STATUS_NOT_YET, 0, false);
+        c.id = 3;
+        let mut d = make_test_process(false, status::STATUS_DEAD, 7, false);
+        d.id = 4;
+        let mut procs = vec![a, b, c, d];
+        sync_statuses(&mut procs);
+        let st: Vec<u8> = procs
+            .iter()
+            .map(|p| p.status.load(Ordering::SeqCst))
+            .collect();
+        assert_eq!(
+            st,
+            vec![
+                status::STATUS_DEAD,
+                status::STATUS_WORKING,
+                status::STATUS_DEAD,
+                status::STATUS_DEAD
+            ]
+        );
+        assert!(procs[0].active_ms.load(Ordering::SeqCst) >= 500);
+        assert!(
+            procs[1].cycle_start.lock().is_some(),
+            "alive keeps its timer"
+        );
+        assert_eq!(procs[3].active_ms.load(Ordering::SeqCst), 7);
+        // Idempotent: a second pass changes nothing.
+        let before = procs[0].active_ms.load(Ordering::SeqCst);
+        sync_statuses(&mut procs);
+        assert_eq!(procs[0].active_ms.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn test_spawn_pty_captures_output_and_clean_exit() {
+        let mut p = spawn_sh("printf 'hello-pty'");
+        assert_eq!(p.name, "sh -c printf 'hello-pty'");
+        let alive = p.alive.clone();
+        wait_until("child to exit", || !alive.load(Ordering::SeqCst));
+        poll_exit_bounded(&mut p, std::time::Duration::from_secs(5));
+        assert_eq!(*p.exit_code.lock(), Some(0));
+        assert!(!failed(&p));
+        assert!(p.parser.lock().screen().contents().contains("hello-pty"));
+        assert!(p.log_buffer.lock().windows(9).any(|w| w == b"hello-pty"));
+    }
+
+    #[test]
+    fn test_spawn_pty_nonzero_exit_is_failed_and_marked_dead() {
+        let mut p = spawn_sh("echo boom; exit 3");
+        let alive = p.alive.clone();
+        wait_until("child to exit", || !alive.load(Ordering::SeqCst));
+        poll_exit_bounded(&mut p, std::time::Duration::from_secs(5));
+        assert!(failed(&p));
+        assert_eq!(exit_reason(&p).as_deref(), Some("exit code 3"));
+        sync_statuses(std::slice::from_mut(&mut p));
+        assert_eq!(p.status.load(Ordering::SeqCst), status::STATUS_DEAD);
+        let tail = log_tail_lines(&p.log_buffer.lock(), 24, 80, LOG_TAIL_LINES);
+        assert_eq!(tail, vec!["boom"]);
+    }
+
+    #[test]
+    fn test_spawn_pty_title_and_cwd() {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let p = spawn_pty(
+            &NativePtySystem::default(),
+            "pwd",
+            &[],
+            Some("custom"),
+            0, // clamped
+            0,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(p.name, "custom");
+        let alive = p.alive.clone();
+        wait_until("pwd to exit", || !alive.load(Ordering::SeqCst));
+        // 0x0 means "unknown": the classic default, never a 1-row grid.
+        assert_eq!(p.parser.lock().screen().size(), (24, 80));
+        let log = String::from_utf8_lossy(&p.log_buffer.lock()).to_string();
+        assert!(log.contains(&dir), "{log:?} should contain {dir}");
+    }
+
+    #[test]
+    fn test_spawn_pty_missing_program_errors() {
+        let res = spawn_pty(
+            &NativePtySystem::default(),
+            "/definitely/not/a/program",
+            &[],
+            None,
+            24,
+            80,
+            "/",
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_drop_kills_running_child_promptly() {
+        let p = spawn_sh("sleep 100");
+        let alive = p.alive.clone();
+        let start = std::time::Instant::now();
+        drop(p);
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        wait_until("reader to see EOF", || !alive.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_keys_reach_the_child() {
+        let mut p = spawn_sh("read line; echo got:$line");
+        let w = p.master_writer.as_mut().unwrap();
+        w.write_all(b"ping\r").unwrap();
+        w.flush().unwrap();
+        let parser = p.parser.clone();
+        wait_until("echo back", || {
+            parser.lock().screen().contents().contains("got:ping")
+        });
+    }
+
+    fn socket_path(tag: &str) -> String {
+        std::env::temp_dir()
+            .join(format!("multistack-proc-{}-{tag}.sock", std::process::id()))
+            .to_string_lossy()
+            .to_string()
+    }
+
+    #[test]
+    fn test_spawn_process_assigns_ids_and_owns_listener_socket() {
+        let sock = socket_path("owned");
+        let mut next_id = 7;
+        let spec = SpawnSpec {
+            launch: Launch::Local {
+                program: "sleep".into(),
+                args: vec!["100".into()],
+            },
+            title: None,
+            rows: 24,
+            cols: 80,
+            local_cwd: "/".into(),
+            project_id: 3,
+            project_dir: "/proj".into(),
+            worktree_dir: Some("/wt".into()),
+            status: Some(StatusOptions {
+                local_socket: sock.clone(),
+            }),
+            activity_dot_enabled: true,
+        };
+        let p = spawn_process(&NativePtySystem::default(), &mut next_id, spec).unwrap();
+        assert_eq!(p.id, 7);
+        assert_eq!(next_id, 8);
+        assert_eq!(p.project_id, 3);
+        assert_eq!(p.project_dir, "/proj");
+        assert_eq!(p.worktree_dir.as_deref(), Some("/wt"));
+        assert_eq!(p.name, "sleep 100");
+        assert_eq!(p.status_socket_path.as_deref(), Some(sock.as_str()));
+        assert_eq!(*p.name_shared.as_ref().unwrap().lock(), "sleep 100");
+        assert!(std::path::Path::new(&sock).exists());
+        // The listener updates the very atomics the Process exposes.
+        {
+            use std::io::Write as _;
+            let mut s = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+            s.write_all(b"start\n").unwrap();
+        }
+        let status = p.status.clone();
+        wait_until("start to land", || {
+            status.load(Ordering::SeqCst) == status::STATUS_WORKING
+        });
+        drop(p);
+        assert!(!std::path::Path::new(&sock).exists(), "drop unlinks socket");
+    }
+
+    #[test]
+    fn test_spawn_process_failure_cleans_up_listener() {
+        let sock = socket_path("fail");
+        let mut next_id = 1;
+        let spec = SpawnSpec {
+            launch: Launch::Local {
+                program: "/definitely/not/a/program".into(),
+                args: vec![],
+            },
+            title: Some("t".into()),
+            rows: 24,
+            cols: 80,
+            local_cwd: "/".into(),
+            project_id: 1,
+            project_dir: "/".into(),
+            worktree_dir: None,
+            status: Some(StatusOptions {
+                local_socket: sock.clone(),
+            }),
+            activity_dot_enabled: true,
+        };
+        assert!(spawn_process(&NativePtySystem::default(), &mut next_id, spec).is_err());
+        assert!(!std::path::Path::new(&sock).exists());
+        // The id is consumed even on failure (ids are never reused).
+        assert_eq!(next_id, 2);
+    }
+
+    #[test]
+    fn test_spawn_process_default_names() {
+        let mut next_id = 1;
+        let mk = |launch| SpawnSpec {
+            launch,
+            title: None,
+            rows: 24,
+            cols: 80,
+            local_cwd: "/".into(),
+            project_id: 1,
+            project_dir: "/".into(),
+            worktree_dir: None,
+            status: None,
+            activity_dot_enabled: false,
+        };
+        let p = spawn_process(
+            &NativePtySystem::default(),
+            &mut next_id,
+            mk(Launch::Local {
+                program: "true".into(),
+                args: vec![],
+            }),
+        )
+        .unwrap();
+        assert_eq!(p.name, "true");
+        assert!(p.status_socket_path.is_none());
+        assert!(p.listener_thread.is_none());
+    }
+
+    #[test]
+    fn test_screen_size_clamps() {
+        assert_eq!(screen_size(0, 0), (24, 80));
+        assert_eq!(screen_size(1, 1), (MIN_SCREEN_ROWS, 1));
+        assert_eq!(screen_size(1, 0), (MIN_SCREEN_ROWS, 80));
+        assert_eq!(screen_size(50, 200), (50, 200));
+    }
+
+    #[test]
+    fn test_tiny_screens_survive_wrapping_output() {
+        // The vt100 underflow this pins: a 1-row grid panicked on the first
+        // line that had to scroll.
+        for (rows, cols) in [(1u16, 1u16), (1, 2), (1, 80), (2, 1)] {
+            let (r, c) = screen_size(rows, cols);
+            let mut parser = vt100::Parser::new(r, c, 0);
+            parser.process(b"/tmp/some/long/path\r\nmore\r\n");
+            let _ = parser.screen().contents_formatted();
+            let _ = log_tail_lines(b"xyz long line\r\n", rows, cols, 3);
+        }
+    }
+
+    #[test]
+    fn test_resize_parsers_to_one_row_does_not_panic_on_output() {
+        let p = make_test_process(true, status::STATUS_NOT_YET, 0, false);
+        let mut processes = vec![p];
+        resize_parsers(&mut processes, 1, 5);
+        assert_eq!(
+            processes[0].parser.lock().screen().size(),
+            (MIN_SCREEN_ROWS, 5)
+        );
+        processes[0]
+            .parser
+            .lock()
+            .process(b"wrapping text\r\nmore\r\n");
+    }
+
+    #[test]
+    fn test_spawn_pty_with_one_row_keeps_reader_alive_until_eof() {
+        let p = spawn_pty(
+            &NativePtySystem::default(),
+            "sh",
+            &["-c".into(), "echo a long line that wraps; echo two".into()],
+            None,
+            1,
+            4,
+            "/",
+        )
+        .unwrap();
+        let alive = p.alive.clone();
+        wait_until("reader thread to report EOF", || {
+            !alive.load(Ordering::SeqCst)
+        });
     }
 }

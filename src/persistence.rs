@@ -1,5 +1,5 @@
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::project::Project;
 use crate::remote::{ProjectTarget, SshTarget};
@@ -35,20 +35,39 @@ pub fn mark_first_launch_seen() -> io::Result<()> {
 }
 
 pub fn save_projects(projects: &[Project]) -> io::Result<()> {
-    let path = projects_file_path();
+    save_projects_to(&projects_file_path(), projects)
+}
+
+/// Write the project list atomically: a crash or a full disk halfway
+/// through must not truncate the previous list (`File::create` would), so
+/// write a sibling temp file and `rename` it over the old one.
+fn save_projects_to(path: &Path, projects: &[Project]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut f = std::fs::File::create(&path)?;
-    for p in projects {
-        writeln!(f, "{}", encode_target(&p.target))?;
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        for p in projects {
+            writeln!(f, "{}", encode_target(&p.target))?;
+        }
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    Ok(())
+    result
 }
 
 pub fn load_project_targets() -> io::Result<Vec<ProjectTarget>> {
-    let path = projects_file_path();
-    let f = match std::fs::File::open(&path) {
+    load_project_targets_from(&projects_file_path())
+}
+
+fn load_project_targets_from(path: &Path) -> io::Result<Vec<ProjectTarget>> {
+    let f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -196,5 +215,149 @@ mod tests {
     fn test_malformed_v2_is_ignored() {
         assert_eq!(decode_target("v2\tbogus"), None);
         assert_eq!(decode_target("v2\tssh\tu\th\tnotaport\t/d"), None);
+    }
+
+    fn temp_file(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("multistack-persist-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("nested").join("projects")
+    }
+
+    #[test]
+    fn test_save_and_load_round_trip_file() {
+        let path = temp_file("roundtrip");
+        let projects = vec![
+            Project::local(1, "a", "/tmp/a"),
+            Project::from_target(
+                2,
+                ProjectTarget::ssh(
+                    SshTarget {
+                        user: Some("u".into()),
+                        host: "h".into(),
+                        port: Some(22),
+                    },
+                    "/srv/x y",
+                ),
+            ),
+        ];
+        // Parent directories are created on demand.
+        save_projects_to(&path, &projects).unwrap();
+        let loaded = load_project_targets_from(&path).unwrap();
+        assert_eq!(
+            loaded,
+            projects
+                .iter()
+                .map(|p| p.target.clone())
+                .collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn test_save_overwrites_and_leaves_no_temp_file() {
+        let path = temp_file("overwrite");
+        save_projects_to(
+            &path,
+            &[Project::local(1, "a", "/a"), Project::local(2, "b", "/b")],
+        )
+        .unwrap();
+        save_projects_to(&path, &[Project::local(1, "c", "/c")]).unwrap();
+        assert_eq!(
+            load_project_targets_from(&path).unwrap(),
+            vec![ProjectTarget::local("/c")]
+        );
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("projects")]);
+        save_projects_to(&path, &[]).unwrap();
+        assert!(load_project_targets_from(&path).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn test_load_missing_file_is_empty() {
+        let path = temp_file("missing");
+        assert!(load_project_targets_from(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_load_mixed_legacy_v2_and_garbage() {
+        let path = temp_file("mixed");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "/legacy/dir\n\nv2\tlocal\t/new\nv2\tbogus\nv2\tssh\t\th\t\t/r\n  /spaced  \n",
+        )
+        .unwrap();
+        let loaded = load_project_targets_from(&path).unwrap();
+        assert_eq!(
+            loaded,
+            vec![
+                ProjectTarget::local("/legacy/dir"),
+                ProjectTarget::local("/new"),
+                ProjectTarget::ssh(
+                    SshTarget {
+                        user: None,
+                        host: "h".into(),
+                        port: None,
+                    },
+                    "/r",
+                ),
+                ProjectTarget::local("/spaced"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn test_escape_unescape_round_trip() {
+        for s in [
+            "",
+            "plain",
+            "tab\there",
+            "nl\nhere",
+            "cr\rhere",
+            "back\\slash",
+            "\\t literal",
+            "trailing\\",
+            "mixed\\\t\n\r\\n",
+        ] {
+            assert_eq!(unescape(&escape(s)), s, "{s:?}");
+            assert!(!escape(s).contains('\t'));
+            assert!(!escape(s).contains('\n'));
+        }
+    }
+
+    #[test]
+    fn test_unescape_unknown_sequences_are_kept() {
+        assert_eq!(unescape("a\\xb"), "a\\xb");
+        assert_eq!(unescape("end\\"), "end\\");
+    }
+
+    #[test]
+    fn test_encoded_fields_are_tab_separated() {
+        let target = ProjectTarget::ssh(
+            SshTarget {
+                user: Some("u\tx".into()),
+                host: "h".into(),
+                port: Some(2),
+            },
+            "/d\te",
+        );
+        let encoded = encode_target(&target);
+        assert_eq!(encoded.split('\t').count(), 6);
+        assert_eq!(decode_target(&encoded), Some(target));
+    }
+
+    #[test]
+    fn test_decode_v2_wrong_field_counts() {
+        assert_eq!(decode_target("v2\tlocal"), None);
+        assert_eq!(decode_target("v2\tlocal\t/a\textra"), None);
+        assert_eq!(decode_target("v2\tssh\tu\th\t22"), None);
+        assert_eq!(decode_target("v2\tssh\tu\th\t99999\t/d"), None);
     }
 }

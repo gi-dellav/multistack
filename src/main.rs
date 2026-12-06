@@ -501,6 +501,17 @@ fn dispatch_event<W: std::io::Write>(
     help_page: &mut crate::ui::HelpPage,
     help_scroll: &mut u16,
 ) -> std::io::Result<bool> {
+    // With the kitty keyboard protocol (`REPORT_EVENT_TYPES`) every key
+    // also produces a Release event. Nothing acts on releases: drop them
+    // here, before the modal overlays below, or a single press would
+    // scroll the help twice and a released Enter could confirm the quit
+    // popup. (`process_event` filters them too; the next tick renders.)
+    if let crossterm::event::Event::Key(key) = &event
+        && key.kind == crossterm::event::KeyEventKind::Release
+    {
+        return Ok(false);
+    }
+
     // Help overlay is modal: scroll / page / close here, never reaching
     // the underlying mode. Only Esc closes it, so `?`/`q`/typing while
     // open never quits or mutates state. `?`/F1 always lands on Help (2/2).
@@ -1056,5 +1067,225 @@ mod tests {
         // Esc closes.
         assert!(!dispatch!(key(KeyCode::Esc)));
         assert!(!show_help);
+    }
+
+    /// Owned state for `dispatch_event`, so each test reads as a key script.
+    struct App {
+        mode: Mode,
+        projects: Vec<Project>,
+        next_project_id: usize,
+        processes: Vec<Process>,
+        next_id: usize,
+        pty: NativePtySystem,
+        terminal: Terminal<CrosstermBackend<Vec<u8>>>,
+        rows: u16,
+        cols: u16,
+        confirm_quit: bool,
+        show_help: bool,
+        help_page: HelpPage,
+        help_scroll: u16,
+    }
+
+    impl App {
+        fn new() -> Self {
+            let (
+                mode,
+                projects,
+                next_project_id,
+                processes,
+                next_id,
+                pty,
+                terminal,
+                rows,
+                cols,
+                confirm_quit,
+                show_help,
+                help_page,
+                help_scroll,
+            ) = harness();
+            App {
+                mode,
+                projects,
+                next_project_id,
+                processes,
+                next_id,
+                pty,
+                terminal,
+                rows,
+                cols,
+                confirm_quit,
+                show_help,
+                help_page,
+                help_scroll,
+            }
+        }
+
+        fn send(&mut self, event: Event) -> bool {
+            dispatch_event(
+                event,
+                &mut self.mode,
+                &mut self.projects,
+                &mut self.next_project_id,
+                &mut self.processes,
+                &mut self.next_id,
+                &self.pty,
+                &mut self.terminal,
+                &mut self.rows,
+                &mut self.cols,
+                true,
+                false,
+                true,
+                &mut self.confirm_quit,
+                &mut self.show_help,
+                &mut self.help_page,
+                &mut self.help_scroll,
+            )
+            .unwrap()
+        }
+
+        /// Press + release, the way a kitty-protocol terminal reports a tap.
+        fn tap(&mut self, code: KeyCode) -> bool {
+            let quit = self.send(key(code));
+            let mut release = KeyEvent::new(code, KeyModifiers::NONE);
+            release.kind = crossterm::event::KeyEventKind::Release;
+            quit || self.send(Event::Key(release))
+        }
+    }
+
+    fn release(code: KeyCode) -> Event {
+        let mut k = KeyEvent::new(code, KeyModifiers::NONE);
+        k.kind = crossterm::event::KeyEventKind::Release;
+        Event::Key(k)
+    }
+
+    #[test]
+    fn test_help_scroll_counts_each_tap_once() {
+        let mut app = App::new();
+        app.tap(KeyCode::Char('?'));
+        assert!(app.show_help);
+        app.tap(KeyCode::Down);
+        assert_eq!(app.help_scroll, 1);
+        app.tap(KeyCode::Enter);
+        assert_eq!(app.help_scroll, 2);
+        app.tap(KeyCode::PageDown);
+        assert_eq!(app.help_scroll, 12);
+        app.tap(KeyCode::Up);
+        assert_eq!(app.help_scroll, 11);
+        app.tap(KeyCode::PageUp);
+        assert_eq!(app.help_scroll, 1);
+        app.tap(KeyCode::Home);
+        assert_eq!(app.help_scroll, 0);
+        app.tap(KeyCode::End);
+        assert_eq!(app.help_scroll, u16::MAX);
+        app.tap(KeyCode::Esc);
+        assert!(!app.show_help);
+        assert_eq!(app.help_scroll, 0);
+    }
+
+    #[test]
+    fn test_help_overlay_swallows_quit_keys() {
+        let mut app = App::new();
+        app.tap(KeyCode::Char('?'));
+        assert!(!app.tap(KeyCode::Char('q')));
+        assert!(app.show_help);
+        assert!(!app.confirm_quit);
+        // `j`/`k` scroll too.
+        app.tap(KeyCode::Char('j'));
+        app.tap(KeyCode::Char('j'));
+        app.tap(KeyCode::Char('k'));
+        assert_eq!(app.help_scroll, 1);
+    }
+
+    #[test]
+    fn test_released_enter_does_not_confirm_quit() {
+        let mut app = App::new();
+        assert!(!app.tap(KeyCode::Char('q')));
+        assert!(app.confirm_quit);
+        assert!(!app.send(release(KeyCode::Enter)));
+        assert!(app.confirm_quit);
+        assert!(app.send(key(KeyCode::Enter)));
+    }
+
+    #[test]
+    fn test_quit_popup_n_cancels() {
+        let mut app = App::new();
+        app.tap(KeyCode::Char('q'));
+        app.tap(KeyCode::Char('N'));
+        assert!(!app.confirm_quit);
+        app.tap(KeyCode::Esc);
+        assert!(app.confirm_quit);
+        app.tap(KeyCode::Char('n'));
+        assert!(!app.confirm_quit);
+    }
+
+    #[test]
+    fn test_resize_event_updates_size() {
+        let mut app = App::new();
+        app.send(Event::Resize(100, 40));
+        assert_eq!((app.cols, app.rows), (100, 40));
+    }
+
+    #[test]
+    fn test_paste_in_normal_mode_is_ignored() {
+        let mut app = App::new();
+        assert!(!app.send(Event::Paste("q\n".into())));
+        assert!(!app.confirm_quit);
+        assert!(matches!(app.mode, Mode::Normal { selected: 0 }));
+    }
+
+    #[test]
+    fn test_prompt_open_and_cancel_through_dispatch() {
+        let mut app = App::new();
+        app.tap(KeyCode::Char('P'));
+        assert!(matches!(
+            app.mode,
+            Mode::Prompt {
+                purpose: PromptPurpose::NewRemoteProject,
+                ..
+            }
+        ));
+        // `q` is text inside a prompt, not quit.
+        assert!(!app.tap(KeyCode::Char('q')));
+        assert!(!app.confirm_quit);
+        if let Mode::Prompt { input, .. } = &app.mode {
+            assert_eq!(input, "q");
+        }
+        app.tap(KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal { .. }));
+        assert_eq!(app.projects.len(), 1);
+    }
+
+    #[test]
+    fn test_cli_parses_flags() {
+        let cli = Cli::try_parse_from([
+            "multistack",
+            "-c",
+            "-w",
+            "-D",
+            "--dont-save",
+            "--remote",
+            "h/srv",
+            "--remote=u@g:/x",
+            "--ssh-suffix",
+            "-o A=1",
+            "--ssh-suffix=-v",
+        ])
+        .unwrap();
+        assert!(cli.continue_session && cli.no_worktree && cli.no_activity_dot && cli.dont_save);
+        assert_eq!(cli.remote, vec!["h/srv", "u@g:/x"]);
+        assert_eq!(cli.ssh_suffix, vec!["-o A=1", "-v"]);
+        let cli = Cli::try_parse_from(["multistack"]).unwrap();
+        assert!(!cli.continue_session && cli.remote.is_empty());
+    }
+
+    #[cfg(feature = "attach")]
+    #[test]
+    fn test_cli_attach_optional_pid() {
+        let cli = Cli::try_parse_from(["multistack", "--attach"]).unwrap();
+        assert_eq!(cli.attach.as_deref(), Some(""));
+        let cli = Cli::try_parse_from(["multistack", "--attach", "1234"]).unwrap();
+        assert_eq!(cli.attach.as_deref(), Some("1234"));
+        let cli = Cli::try_parse_from(["multistack"]).unwrap();
+        assert!(cli.attach.is_none());
     }
 }
